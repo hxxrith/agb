@@ -1,12 +1,12 @@
 <div align="center">
 
-[![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-green.svg)](https://github.com/hxxrith/agb)
+[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-green.svg)](https://github.com/hxxrith/agb)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 [![Maintained: Yes](https://img.shields.io/badge/Maintained-yes-green.svg)](https://github.com/hxxrith/agb/graphs/commit-activity)
-[![Tests: 27 Passing](https://img.shields.io/badge/Tests-27%20passing-success.svg)](tests/test_agb.py)
+[![Tests: 28 Passing](https://img.shields.io/badge/Tests-28%20passing-success.svg)](tests/test_agb.py)
 
-<h1 align="center">agb — Agent Bridge v0.6.0</h1>
+<h1 align="center">agb — Agent Bridge v0.7.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
@@ -23,6 +23,16 @@ A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and con
 ---
 
 ## Changelogs
+
+### Changelog v0.7.0
+```text
+Added persistent local warm `indra-ocr` HTTP worker (`agb/ocr_server.py`, auto-started on 127.0.0.1:19499):
+  - Keeps `OrtOCR` (det.onnx + rec.onnx) warm in RAM with `HF_HUB_OFFLINE=1` (zero cold-start / network checks)
+  - Skips unnecessary PDF scan orientation/order passes (`orient=None`, `order=None`) and downscales to 540px before OCR while rescaling bounding boxes back to exact native device pixels
+  - Drops `agb inspect` OCR latency from ~17s down to ~2–3s (~6–8x faster)
+  - `agb daemon status` / `agb daemon stop` now also report and stop the local OCR worker
+Expanded pytest suite to 28 offline unit tests
+```
 
 ### Changelog v0.6.0
 ```text

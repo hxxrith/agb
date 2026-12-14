@@ -1,11 +1,13 @@
-"""indra-ocr visual inspection backend with automatic gridded-screenshot fallback."""
+"""indra-ocr visual inspection backend (warm persistent local worker + CLI + gridded-screenshot fallback)."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +16,7 @@ from typing import Any
 from .adb import AdbClient, AdbError
 from .annotate import capture_screenshot_bytes, save_screenshot
 from .fast import ensure_fast_client
+from .ocr_server import DEFAULT_OCR_PORT
 from .ui import UiElement, UiSnapshot, capture_snapshot, save_snapshot
 
 
@@ -23,6 +26,111 @@ def find_indra_ocr_binary() -> str | None:
     if env_p and os.path.isfile(env_p):
         return env_p
     return shutil.which("indra-ocr")
+
+
+def find_indra_python() -> str | None:
+    """Locate a Python interpreter that has `indra_ocr` installed."""
+    env_py = os.environ.get("AGB_INDRA_PYTHON")
+    if env_py and os.path.isfile(env_py):
+        return env_py
+
+    # 1. Check sibling Python of `indra-ocr` binary (e.g., Python313/Scripts/indra-ocr.exe -> Python313/python.exe)
+    binary = find_indra_ocr_binary()
+    if binary:
+        bpath = Path(binary).resolve()
+        for cand in (
+            bpath.parent / "python.exe",
+            bpath.parent / "python",
+            bpath.parent.parent / "python.exe",
+            bpath.parent.parent / "bin" / "python3",
+            bpath.parent.parent / "bin" / "python",
+        ):
+            if cand.is_file():
+                return str(cand)
+
+    # 2. Check current Python if indra_ocr is importable here
+    try:
+        import indra_ocr  # noqa: F401
+
+        return sys.executable
+    except Exception:
+        return None
+
+
+def _ocr_port() -> int:
+    return int(os.environ.get("AGB_OCR_PORT") or DEFAULT_OCR_PORT)
+
+
+def ping_ocr_server(port: int | None = None, *, timeout: float = 0.35) -> tuple[bool, float]:
+    p = port or _ocr_port()
+    t0 = time.perf_counter()
+    conn = http.client.HTTPConnection("127.0.0.1", p, timeout=timeout)
+    try:
+        conn.request("GET", "/ping")
+        resp = conn.getresponse()
+        raw = resp.read()
+        ok = resp.status == 200 and b'"ok": true' in raw.lower()
+        return ok, (time.perf_counter() - t0) * 1000.0
+    except Exception:
+        return False, (time.perf_counter() - t0) * 1000.0
+    finally:
+        conn.close()
+
+
+def stop_ocr_server(port: int | None = None) -> bool:
+    p = port or _ocr_port()
+    conn = http.client.HTTPConnection("127.0.0.1", p, timeout=1.0)
+    try:
+        conn.request("POST", "/shutdown")
+        conn.getresponse().read()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
+def ensure_ocr_server(port: int | None = None, *, start_timeout: float = 20.0) -> int | None:
+    """Ensure the persistent local indra-ocr HTTP worker is warm and return its port, or None."""
+    p = port or _ocr_port()
+    ok, _ = ping_ocr_server(p)
+    if ok:
+        return p
+
+    py = find_indra_python()
+    if not py:
+        return None
+
+    server_script = Path(__file__).resolve().parent / "ocr_server.py"
+    env = os.environ.copy()
+    env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+
+    try:
+        subprocess.Popen(
+            [py, str(server_script), "--port", str(p)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=creationflags,
+            close_fds=(os.name != "nt"),
+        )
+    except OSError:
+        return None
+
+    deadline = time.monotonic() + start_timeout
+    while time.monotonic() < deadline:
+        ok, _ = ping_ocr_server(p, timeout=0.5)
+        if ok:
+            return p
+        time.sleep(0.25)
+    return None
 
 
 def parse_indra_json(
@@ -36,8 +144,7 @@ def parse_indra_json(
     scale_x: float = 1.0,
     scale_y: float = 1.0,
 ) -> UiSnapshot:
-    """Parse `indra-ocr --format json` output into a clickable UiSnapshot with @eN refs."""
-    # Find the JSON object line (indra-ocr outputs one JSON object per page)
+    """Parse `indra-ocr --format json` (or warm server JSON) into a clickable UiSnapshot with @eN refs."""
     obj: dict[str, Any] | None = None
     for line in reversed(raw_output.splitlines()):
         s = line.strip()
@@ -99,6 +206,46 @@ def parse_indra_json(
     )
 
 
+def _run_via_warm_server(
+    img_bytes: bytes,
+    *,
+    serial: str,
+    package: str,
+    min_conf: float,
+    include_all: bool,
+    max_elements: int,
+    max_width: int = 540,
+    timeout: float = 25.0,
+) -> UiSnapshot | None:
+    port = ensure_ocr_server()
+    if port is None:
+        return None
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            f"/ocr?max_width={int(max_width)}",
+            body=img_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status != 200:
+            return None
+        return parse_indra_json(
+            raw,
+            serial=serial,
+            package=package,
+            min_conf=min_conf,
+            include_status_bar=include_all,
+            max_elements=max_elements,
+        )
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
 def run_indra_ocr(
     adb: AdbClient,
     *,
@@ -108,20 +255,35 @@ def run_indra_ocr(
     max_elements: int = 200,
     timeout: float = 45.0,
 ) -> UiSnapshot:
-    """Capture screen via fast daemon and run `indra-ocr --format json` to produce clickable @eN refs."""
-    binary = find_indra_ocr_binary()
-    if not binary:
-        raise AdbError("indra-ocr binary not found on PATH (install with: pip install indra-ocr)")
-
+    """Capture screen via fast daemon and run indra-ocr (warm local server first, CLI fallback)."""
     fc = ensure_fast_client(adb)
     serial = fc.serial or adb.resolve_serial()
     img_bytes = capture_screenshot_bytes(adb)
+
+    # 1. Fast path: persistent local warm indra-ocr worker (~1.5-2s, zero cold-start!)
+    warm_snap = _run_via_warm_server(
+        img_bytes,
+        serial=serial,
+        package=package,
+        min_conf=min_conf,
+        include_all=include_all,
+        max_elements=max_elements,
+    )
+    if warm_snap is not None and warm_snap.elements:
+        save_snapshot(warm_snap)
+        return warm_snap
+
+    # 2. Fallback: one-shot indra-ocr CLI subprocess
+    binary = find_indra_ocr_binary()
+    if not binary:
+        raise AdbError("indra-ocr binary not found on PATH (install with: pip install indra-ocr)")
 
     tmp_path = Path(tempfile.gettempdir()) / f"agb-ocr-{int(time.time() * 1000)}.png"
     tmp_path.write_bytes(img_bytes)
     try:
         env = os.environ.copy()
         env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        env.setdefault("HF_HUB_OFFLINE", "1")
         proc = subprocess.run(
             [binary, str(tmp_path), "--format", "json"],
             capture_output=True,
@@ -188,7 +350,7 @@ def inspect_screen(
         except AdbError:
             snap = None
 
-    # Default visual inspector: indra-ocr (text + exact device-pixel bounding boxes as @eN refs)
+    # Default visual inspector: indra-ocr (warm worker -> CLI)
     pkg = snap.package if snap else ""
     try:
         ocr_snap = run_indra_ocr(

@@ -12,7 +12,8 @@ agb/
   fast.py        # Persistent on-device uiautomator2 JSON-RPC daemon over `adb forward`
   ui.py          # Semantic UI hierarchy parser, @eN ref cache, target resolution
   popup.py       # Safe promo banner, modal, dialog, and permission prompt dismissal
-  ocr.py         # indra-ocr default visual inspection + gridded-screenshot fallback
+  ocr.py         # indra-ocr default visual inspection (warm worker -> CLI -> screenshot fallback)
+  ocr_server.py  # Persistent local HTTP worker keeping OrtOCR warm in RAM on 127.0.0.1:19499
   wifi.py        # Wireless ADB debugging (USB-to-Wi-Fi tcpip, Android 11+ pair, connect/disconnect)
   annotate.py    # Screenshot capture + Pillow Set-of-Mark (@eN) bounding-box overlay
   actions.py     # High-level actions (tap, swipe, scroll, type, open, close, wait, run)

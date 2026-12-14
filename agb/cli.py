@@ -31,7 +31,7 @@ from .actions import (
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
-from .ocr import inspect_screen
+from .ocr import inspect_screen, ping_ocr_server, stop_ocr_server
 from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
 from .wifi import wifi_connect, wifi_disconnect, wifi_enable, wifi_pair, wifi_status
@@ -621,15 +621,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if act == "stop":
                 res = stop_daemon(adb)
-                _emit({"ok": True, **res}, as_json=as_json, text=f"daemon stopped serial={res['serial']}")
+                ocr_stopped = stop_ocr_server()
+                res["ocr_stopped"] = ocr_stopped
+                suffix = " + local ocr worker stopped" if ocr_stopped else ""
+                _emit({"ok": True, **res}, as_json=as_json, text=f"daemon stopped serial={res['serial']}{suffix}")
                 return 0
             if act == "status":
                 res = daemon_status(adb)
+                ocr_ok, ocr_ms = ping_ocr_server()
+                res["ocr_worker"] = {"running": ocr_ok, "ping_ms": round(ocr_ms, 2) if ocr_ok else None}
                 text = (
                     f"daemon running serial={res['serial']} port={res['local_port']} ping={res['ping_ms']}ms"
                     if res["running"]
                     else f"daemon stopped serial={res['serial']}"
                 )
+                text += f"\nocr_worker={'running (' + str(round(ocr_ms, 1)) + 'ms)' if ocr_ok else 'stopped'}"
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
                 return 0 if res["running"] else 1
 

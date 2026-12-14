@@ -179,7 +179,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.6.0" in capsys.readouterr().out
+    assert "agb 0.7.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -464,3 +464,11 @@ def test_inspect_screen_falls_back_to_screenshot_when_ocr_fails(tmp_path, monkey
     assert res["fallback"]["grid"] is True
     assert Path(res["fallback"]["path"]).is_file()
     Path(res["fallback"]["path"]).unlink(missing_ok=True)
+
+
+def test_parse_indra_json_rescaling():
+    raw = json.dumps({"lines": [{"box": [50.0, 100.0, 200.0, 140.0], "text": "YouTube", "conf": 0.99}]})
+    snap = parse_indra_json(raw, serial="DEV1", scale_x=2.0, scale_y=2.0)
+    assert len(snap.elements) == 1
+    assert snap.elements[0].bounds == (100, 200, 400, 280)
+    assert snap.elements[0].center == (250, 240)

@@ -260,6 +260,14 @@ def _infer_role(class_name: str, *, editable: bool, checkable: bool, scrollable:
     return "view"
 
 
+CHROME_PACKAGE_TOKENS = ("inputmethod", "keyboard", "gboard", "swiftkey", ".ime")
+
+
+def _is_ime_package(package: str) -> bool:
+    pl = (package or "").lower()
+    return any(tok in pl for tok in CHROME_PACKAGE_TOKENS)
+
+
 def parse_ui_xml(
     xml_text: str,
     *,
@@ -267,8 +275,13 @@ def parse_ui_xml(
     interactive_only: bool = False,
     include_all: bool = False,
     max_elements: int = 200,
+    tail: bool = False,
 ) -> UiSnapshot:
-    """Parse Android UIAutomator XML into a flat semantic UiSnapshot with @eN refs."""
+    """Parse Android UIAutomator XML into a flat semantic UiSnapshot with @eN refs.
+
+    By default (when `include_all=False`), filters out soft-keyboard (IME) nodes and
+    `com.android.systemui` status-bar chrome whenever a real foreground app is present.
+    """
     xml_start = xml_text.find("<?xml")
     if xml_start == -1:
         xml_start = xml_text.find("<hierarchy")
@@ -280,21 +293,30 @@ def parse_ui_xml(
     except ET.ParseError as exc:
         raise AdbError(f"Failed to parse UI hierarchy XML: {exc}") from exc
 
-    elements: list[UiElement] = []
+    all_nodes = list(root.iter("node"))
     pkg_counts: dict[str, int] = {}
+    for node in all_nodes:
+        pkg = (node.attrib.get("package") or "").strip()
+        if pkg and pkg != "com.android.systemui" and not _is_ime_package(pkg):
+            pkg_counts[pkg] = pkg_counts.get(pkg, 0) + 1
 
-    for node in root.iter("node"):
+    has_foreground_app = bool(pkg_counts)
+    elements: list[UiElement] = []
+
+    for node in all_nodes:
         bounds = _parse_bounds(node.attrib.get("bounds", ""))
         if not bounds:
             continue
+
+        package = (node.attrib.get("package") or "").strip()
+        if not include_all and has_foreground_app:
+            if package == "com.android.systemui" or _is_ime_package(package):
+                continue
 
         text = (node.attrib.get("text") or "").strip()
         content_desc = (node.attrib.get("content-desc") or "").strip()
         resource_id = (node.attrib.get("resource-id") or "").strip()
         class_name = (node.attrib.get("class") or "").strip()
-        package = (node.attrib.get("package") or "").strip()
-        if package and package != "com.android.systemui":
-            pkg_counts[package] = pkg_counts.get(package, 0) + 1
 
         clickable = _bool_attr(node, "clickable")
         long_clickable = _bool_attr(node, "long-clickable")
@@ -346,8 +368,11 @@ def parse_ui_xml(
                 password=password,
             )
         )
-        if max_elements > 0 and len(elements) >= max_elements:
+        if not tail and max_elements > 0 and len(elements) >= max_elements:
             break
+
+    if tail and max_elements > 0 and len(elements) > max_elements:
+        elements = elements[-max_elements:]
 
     dominant_pkg = max(pkg_counts.items(), key=lambda kv: kv[1])[0] if pkg_counts else ""
     return UiSnapshot(
@@ -370,6 +395,7 @@ def capture_snapshot(
     interactive_only: bool = False,
     include_all: bool = False,
     max_elements: int = 200,
+    tail: bool = False,
     compressed: bool = False,
     save: bool = True,
     fast: FastClient | None = None,
@@ -383,6 +409,7 @@ def capture_snapshot(
         interactive_only=interactive_only,
         include_all=include_all,
         max_elements=max_elements,
+        tail=tail,
     )
     if save:
         save_snapshot(snap)

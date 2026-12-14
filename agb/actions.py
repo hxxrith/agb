@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -212,6 +213,22 @@ def press_key(adb: AdbClient, key: str) -> dict[str, Any]:
     return {"action": "key", "key": key_name, "code": code}
 
 
+def is_keyboard_visible(adb: AdbClient) -> bool:
+    """Return True if the Android soft keyboard (IME) is currently shown."""
+    out = adb.shell("dumpsys input_method | grep -E 'mInputShown=' | head -n 2", check=False)
+    return "mInputShown=true" in out
+
+
+def hide_keyboard(adb: AdbClient) -> dict[str, Any]:
+    """Dismiss the soft keyboard only if it is currently visible (avoids stray Back nav)."""
+    if is_keyboard_visible(adb):
+        fc = ensure_fast_client(adb)
+        fc.press_key_code(KEY_MAP["back"])
+        time.sleep(0.2)
+        return {"action": "hide_keyboard", "hidden": True}
+    return {"action": "hide_keyboard", "hidden": False}
+
+
 def type_text(
     adb: AdbClient,
     text: str,
@@ -219,6 +236,7 @@ def type_text(
     target: str | None = None,
     clear: bool = False,
     enter: bool = False,
+    hide_kb: bool = False,
     fresh: bool = False,
 ) -> dict[str, Any]:
     tapped: dict[str, Any] | None = None
@@ -241,6 +259,10 @@ def type_text(
     if enter:
         adb.shell("input keyevent 66")
 
+    kb_hidden = False
+    if hide_kb:
+        kb_hidden = hide_keyboard(adb)["hidden"]
+
     return {
         "action": "type",
         "text": text,
@@ -248,6 +270,7 @@ def type_text(
         "tapped": tapped,
         "cleared": clear,
         "enter": enter,
+        "keyboard_hidden": kb_hidden,
     }
 
 
@@ -475,15 +498,56 @@ def wait_for_element(
         time.sleep(interval)
 
 
+def scroll_until(
+    adb: AdbClient,
+    query: str,
+    *,
+    direction: str = "down",
+    max_scrolls: int = 10,
+    distance: float = 0.55,
+    duration_ms: int = 300,
+    delay: float = 0.35,
+) -> dict[str, Any]:
+    """Scroll in a single process over the fast RPC daemon until an element matching `query` appears."""
+    fc = ensure_fast_client(adb)
+    for scroll_idx in range(max_scrolls + 1):
+        snap = capture_snapshot(adb, save=True, fast=fc)
+        matches = find_elements(snap, query)
+        if matches:
+            return {
+                "action": "scroll_until",
+                "query": query,
+                "direction": direction,
+                "scrolls": scroll_idx,
+                "found": True,
+                "element": matches[0].to_dict(),
+            }
+        if scroll_idx >= max_scrolls:
+            break
+        swipe(adb, direction, duration_ms=duration_ms, distance=distance, scroll_semantics=True)
+        if delay > 0:
+            time.sleep(delay)
+
+    raise AdbError(
+        f"Element matching {query!r} not found after {max_scrolls} scroll(s) {direction}."
+    )
+
+
 def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
-    """Execute a JSON list of actions sequentially."""
-    p = Path(script_path)
-    if not p.is_file():
-        raise AdbError(f"Script file not found: {p}", exit_code=2)
+    """Execute a JSON list of actions sequentially (pass '-' to read JSON from stdin)."""
+    if str(script_path) == "-":
+        raw_text = sys.stdin.read()
+        label = "<stdin>"
+    else:
+        p = Path(script_path)
+        if not p.is_file():
+            raise AdbError(f"Script file not found: {p}", exit_code=2)
+        raw_text = p.read_text(encoding="utf-8")
+        label = str(p)
     try:
-        steps = json.loads(p.read_text(encoding="utf-8"))
+        steps = json.loads(raw_text)
     except ValueError as exc:
-        raise AdbError(f"Invalid JSON in {p}: {exc}", exit_code=2) from exc
+        raise AdbError(f"Invalid JSON in {label}: {exc}", exit_code=2) from exc
     if not isinstance(steps, list):
         raise AdbError("Run script must be a JSON array of step objects.", exit_code=2)
 
@@ -512,7 +576,10 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
                 target=step.get("target"),
                 clear=bool(step.get("clear", False)),
                 enter=bool(step.get("enter", False)),
+                hide_kb=bool(step.get("hide_keyboard", False)),
             )
+        elif act == "hide_keyboard":
+            res = hide_keyboard(adb)
         elif act in {"swipe", "scroll"}:
             res = swipe(
                 adb,
@@ -520,6 +587,16 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
                 duration_ms=int(step.get("ms", 300)),
                 distance=float(step.get("distance", 0.6)),
                 scroll_semantics=(act == "scroll"),
+            )
+        elif act in {"scroll_until", "scroll-until"}:
+            res = scroll_until(
+                adb,
+                str(step["query"]),
+                direction=str(step.get("direction", "down")),
+                max_scrolls=int(step.get("max", 10)),
+                distance=float(step.get("distance", 0.55)),
+                duration_ms=int(step.get("ms", 300)),
+                delay=float(step.get("delay", 0.35)),
             )
         elif act == "key":
             res = press_key(adb, str(step["key"]))
@@ -536,7 +613,12 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
             time.sleep(secs)
             res = {"action": "sleep", "seconds": secs}
         elif act in {"snapshot", "snap"}:
-            snap = capture_snapshot(adb, interactive_only=bool(step.get("interactive", False)))
+            snap = capture_snapshot(
+                adb,
+                interactive_only=bool(step.get("interactive", False)),
+                tail=bool(step.get("tail", False)),
+                max_elements=int(step.get("max", 200)),
+            )
             res = {"action": "snapshot", "count": len(snap.elements), "package": snap.package}
         elif act in {"dismiss", "popup", "unblock"}:
             res = dismiss_popups(
@@ -557,4 +639,4 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
             raise AdbError(f"Step {idx}: unsupported action {act!r}", exit_code=2)
         results.append({"step": idx, **res})
 
-    return {"script": str(p), "completed": len(results), "results": results}
+    return {"script": label, "completed": len(results), "results": results}

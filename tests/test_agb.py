@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agb.actions import _escape_android_input_text, swipe
+from agb.actions import _escape_android_input_text, hide_keyboard, run_script, scroll_until, swipe
 from agb.adb import parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
@@ -170,7 +170,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.2.0" in capsys.readouterr().out
+    assert "agb 0.3.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -236,3 +236,76 @@ def test_dismiss_popups_dry_run(tmp_path, monkeypatch):
     assert res["count"] == 1
     assert res["dismissed"][0]["tapped"] is False
     assert not fake_fc.click.called
+
+
+def test_parse_ui_xml_filters_systemui_and_keyboard_by_default():
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="23:10" resource-id="com.android.systemui:id/clock" class="android.widget.TextView" package="com.android.systemui" content-desc="" clickable="false" bounds="[120,0][193,56]" />
+  <node text="q" resource-id="com.google.android.inputmethod.latin:id/key" class="android.widget.TextView" package="com.google.android.inputmethod.latin" content-desc="q" clickable="true" bounds="[14,1134][83,1235]" />
+  <node text="Siblings S&amp;S" resource-id="com.whatsapp:id/name" class="android.widget.TextView" package="com.whatsapp" content-desc="" clickable="true" bounds="[144,274][447,316]" />
+</hierarchy>"""
+    snap = parse_ui_xml(xml, serial="DEV1")
+    assert snap.package == "com.whatsapp"
+    assert len(snap.elements) == 1
+    assert snap.elements[0].text == "Siblings S&S"
+
+    snap_all = parse_ui_xml(xml, serial="DEV1", include_all=True)
+    assert len(snap_all.elements) == 3
+
+
+def test_parse_ui_xml_tail_preserves_refs():
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1", max_elements=2, tail=True)
+    assert len(snap.elements) == 2
+    assert [e.ref for e in snap.elements] == ["@e3", "@e4"]
+
+
+def test_hide_keyboard_only_when_visible(monkeypatch):
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+
+    fake_adb.shell.return_value = "mInputShown=false"
+    res_closed = hide_keyboard(fake_adb)
+    assert res_closed["hidden"] is False
+    assert not fake_fc.press_key_code.called
+
+    fake_adb.shell.return_value = "mInputShown=true"
+    res_open = hide_keyboard(fake_adb)
+    assert res_open["hidden"] is True
+    fake_fc.press_key_code.assert_called_once_with(4)
+
+
+def test_scroll_until_finds_on_second_scroll(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    xml_page1 = """<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0">
+      <node text="Item A" resource-id="" class="android.widget.TextView" package="com.demo" content-desc="" clickable="true" bounds="[40,300][680,400]" />
+    </hierarchy>"""
+    xml_page2 = """<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0">
+      <node text="Target Item" resource-id="" class="android.widget.TextView" package="com.demo" content-desc="" clickable="true" bounds="[40,300][680,400]" />
+    </hierarchy>"""
+
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.device_info.return_value = {"displayWidth": 720, "displayHeight": 1544}
+    fake_fc.dump_hierarchy.side_effect = [xml_page1, xml_page2]
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+    monkeypatch.setattr("agb.ui.ensure_fast_client", lambda adb: fake_fc)
+
+    res = scroll_until(fake_adb, "Target Item", max_scrolls=5, delay=0)
+    assert res["found"] is True
+    assert res["scrolls"] == 1
+    assert res["element"]["text"] == "Target Item"
+    assert fake_fc.swipe.call_count == 1
+
+
+def test_run_script_stdin_and_do_chaining(monkeypatch, capsys):
+    fake_adb = MagicMock()
+    monkeypatch.setattr("sys.stdin", io.StringIO('[{"action": "sleep", "seconds": 0}]'))
+    res = run_script(fake_adb, "-")
+    assert res["script"] == "<stdin>"
+    assert res["completed"] == 1
+
+    # Test `agb do` rejects nested `do`
+    rc = main(["do", "do state"])
+    assert rc == 2

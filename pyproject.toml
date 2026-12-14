@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agb"
-version = "0.2.0"
+version = "0.3.0"
 description = "Agent Bridge (agb) — fast adb-like shell CLI for AI agents to inspect and control Android apps."
 requires-python = ">=3.10"
 dependencies = [

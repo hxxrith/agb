@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 from typing import Any, Sequence
@@ -15,11 +16,13 @@ from .actions import (
     get_current_activity,
     get_device_state,
     get_notifications,
+    hide_keyboard,
     list_apps,
     longpress,
     open_target,
     press_key,
     run_script,
+    scroll_until,
     swipe,
     tap,
     type_text,
@@ -90,9 +93,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_snap = sub.add_parser("snapshot", aliases=["snap"], help="Capture semantic UI tree with @e1/@e2 refs")
     p_snap.add_argument("-i", "--interactive", action="store_true", help="Only interactive elements")
-    p_snap.add_argument("-a", "--all", action="store_true", help="Include layout containers")
+    p_snap.add_argument("-a", "--all", action="store_true", help="Include layout containers, status bar, and keyboard")
     p_snap.add_argument("--max", type=int, default=200, help="Max elements to return (default 200)")
-    p_snap.add_argument("--compressed", action="store_true", help="Use uiautomator --compressed")
+    p_snap.add_argument("--tail", action="store_true", help="Keep the last --max elements (ideal for chats/logs)")
+    p_snap.add_argument("--compressed", action="store_true", help="Use compressed UI hierarchy")
 
     p_find = sub.add_parser("find", help="Search UI elements by text, id:<res>, desc:<str>, role:<r>, class:<c>")
     p_find.add_argument("query", help="Search query")
@@ -127,7 +131,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_type.add_argument("-t", "--target", help="Tap this target (@eN, text, id:..., x,y) before typing")
     p_type.add_argument("--clear", action="store_true", help="Clear existing text before typing")
     p_type.add_argument("--enter", action="store_true", help="Press Enter after typing")
+    p_type.add_argument("--hide-keyboard", action="store_true", help="Dismiss soft keyboard after typing")
     p_type.add_argument("--fresh", action="store_true", help="Force fresh UI dump for --target")
+
+    sub.add_parser("hide-keyboard", help="Dismiss soft keyboard if currently visible")
 
     p_swipe = sub.add_parser("swipe", help="Swipe finger (up|down|left|right or x1,y1,x2,y2)")
     p_swipe.add_argument("spec", help="Direction (up|down|left|right) or x1,y1,x2,y2")
@@ -138,6 +145,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_scroll.add_argument("direction", choices=["up", "down", "left", "right"], help="Viewport scroll direction")
     p_scroll.add_argument("--ms", type=int, default=350, help="Duration in ms (default 350)")
     p_scroll.add_argument("--distance", type=float, default=0.6, help="Screen fraction 0.1-0.9 (default 0.6)")
+
+    p_su = sub.add_parser("scroll-until", help="Scroll until an element matching query appears")
+    p_su.add_argument("query", help="Element query (text, id:..., desc:..., role:...)")
+    p_su.add_argument("--dir", dest="direction", choices=["up", "down", "left", "right"], default="down", help="Scroll direction (default down)")
+    p_su.add_argument("--max", type=int, default=10, help="Max scrolls before failing (default 10)")
+    p_su.add_argument("--distance", type=float, default=0.55, help="Screen fraction 0.1-0.9 (default 0.55)")
+    p_su.add_argument("--ms", type=int, default=300, help="Swipe duration in ms (default 300)")
+    p_su.add_argument("--delay", type=float, default=0.35, help="Pause between scrolls in seconds (default 0.35)")
 
     p_key = sub.add_parser("key", help="Send semantic key (back, home, enter, ...) or Android keycode")
     p_key.add_argument("name", help="Key name or numeric keycode")
@@ -174,8 +189,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--interval", type=float, default=0.6, help="Poll interval in seconds (default 0.6)")
     p_wait.add_argument("--gone", action="store_true", help="Wait for element to disappear")
 
-    p_run = sub.add_parser("run", help="Run a JSON sequence of actions from a file")
-    p_run.add_argument("script", help="Path to JSON step list")
+    p_run = sub.add_parser("run", help="Run a JSON sequence of actions from a file or '-' (stdin)")
+    p_run.add_argument("script", help="Path to JSON step list, or '-' to read JSON from stdin")
+
+    p_do = sub.add_parser("do", help="Chain multiple agb subcommands in a single process (zero startup tax)")
+    p_do.add_argument("steps", nargs="+", help='Quoted subcommands, e.g. "tap e5" "type hi -t id:entry" "tap id:send"')
 
     # Persistent RPC daemon (auto-started on demand)
     p_daemon = sub.add_parser("daemon", help="Manage persistent on-device RPC daemon")
@@ -270,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 interactive_only=args.interactive,
                 include_all=args.all,
                 max_elements=args.max,
+                tail=args.tail,
                 compressed=args.compressed,
                 save=True,
             )
@@ -356,9 +375,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target=args.target,
                 clear=args.clear,
                 enter=args.enter,
+                hide_kb=args.hide_keyboard,
                 fresh=args.fresh,
             )
-            _emit({"ok": True, **res}, as_json=as_json, text=f"typed {len(args.text)} chars")
+            suffix = " (keyboard hidden)" if res.get("keyboard_hidden") else ""
+            _emit({"ok": True, **res}, as_json=as_json, text=f"typed {len(args.text)} chars{suffix}")
+            return 0
+
+        if cmd == "hide-keyboard":
+            res = hide_keyboard(adb)
+            _emit(
+                {"ok": True, **res},
+                as_json=as_json,
+                text="keyboard hidden" if res["hidden"] else "keyboard already closed",
+            )
             return 0
 
         if cmd == "swipe":
@@ -376,6 +406,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {"ok": True, **res},
                 as_json=as_json,
                 text=f"scrolled {args.direction} ({res['from']} -> {res['to']})",
+            )
+            return 0
+
+        if cmd == "scroll-until":
+            res = scroll_until(
+                adb,
+                args.query,
+                direction=args.direction,
+                max_scrolls=args.max,
+                distance=args.distance,
+                duration_ms=args.ms,
+                delay=args.delay,
+            )
+            el = res["element"]
+            label = el["text"] or el["content_desc"] or el["short_id"]
+            _emit(
+                {"ok": True, **res},
+                as_json=as_json,
+                text=f"found {el['ref']} {label} after {res['scrolls']} scroll(s)",
             )
             return 0
 
@@ -455,6 +504,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 as_json=as_json,
                 text=f"completed {res['completed']} steps from {res['script']}",
             )
+            return 0
+
+        if cmd == "do":
+            step_results: list[dict[str, Any]] = []
+            for idx, step_str in enumerate(args.steps, start=1):
+                tokens = shlex.split(step_str)
+                if not tokens:
+                    continue
+                if tokens[0] == "do":
+                    raise AdbError("Nested `do` commands are not allowed.", exit_code=2)
+                sub_argv: list[str] = []
+                if serial:
+                    sub_argv.extend(["-s", serial])
+                if as_json:
+                    sub_argv.append("--json")
+                sub_argv.extend(tokens)
+                rc = main(sub_argv)
+                step_results.append({"step": idx, "command": step_str, "exit_code": rc})
+                if rc != 0:
+                    return rc
             return 0
 
         if cmd == "daemon":

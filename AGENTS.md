@@ -35,7 +35,8 @@ README.md        # User documentation
    - OS runtime permission dialogs must stay **opt-in** (`--allow-permissions`).
 4. **Agent-friendly CLI contract (`agb/cli.py`).**
    - Every command must support `--json` and `-s <serial>` before or after the subcommand (except after `adb`/`shell` passthrough).
-   - Keep default text output compact and token-efficient.
+   - Keep default text output compact and token-efficient: `parse_ui_xml` filters out `com.android.systemui` status bar and soft keyboard (IME) nodes by default when a foreground app is active (`--all` overrides).
+   - Prefer single-process batching (`agb do "..." "..."` or `agb run -` or `agb scroll-until`) when chaining multiple steps to avoid per-call Python startup overhead.
    - Exit codes: `0` success, `1` action/not-found/timeout error, `2` usage/device error.
 5. **Windows PowerShell compatibility.**
    - PowerShell treats `@e5` as splatting; `REF_RE` accepts both `@e5` and `e5`. Keep both supported.

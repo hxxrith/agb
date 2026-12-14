@@ -1,0 +1,552 @@
+"""High-level agent actions for controlling Android devices and apps."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from .adb import AdbClient, AdbError
+from .annotate import save_screenshot
+from .fast import ensure_fast_client
+from .ui import (
+    UiElement,
+    UiSnapshot,
+    capture_snapshot,
+    find_elements,
+    resolve_target,
+)
+
+KEY_MAP: dict[str, int] = {
+    "home": 3,
+    "back": 4,
+    "call": 5,
+    "endcall": 6,
+    "up": 19,
+    "down": 20,
+    "left": 21,
+    "right": 22,
+    "center": 23,
+    "volup": 24,
+    "volume_up": 24,
+    "voldown": 25,
+    "volume_down": 25,
+    "power": 26,
+    "camera": 27,
+    "clear": 28,
+    "tab": 61,
+    "space": 62,
+    "enter": 66,
+    "del": 67,
+    "backspace": 67,
+    "menu": 82,
+    "search": 84,
+    "play_pause": 85,
+    "next": 87,
+    "prev": 88,
+    "esc": 111,
+    "escape": 111,
+    "forward_del": 112,
+    "move_home": 122,
+    "move_end": 123,
+    "mute": 164,
+    "recents": 187,
+    "app_switch": 187,
+    "sleep": 223,
+    "wake": 224,
+    "wakeup": 224,
+    "paste": 279,
+    "copy": 278,
+    "cut": 277,
+}
+
+SWIPE_COORD_RE = re.compile(r"^\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*$")
+
+
+def _escape_android_input_text(text: str) -> str:
+    """Escape text for `adb shell input text <escaped>`."""
+    # Android `input text` treats %s as space; shell metacharacters need backslash escaping
+    special = set("\\\"'`$&|;<>()[]{}*?~#!")
+    out: list[str] = []
+    for ch in text:
+        if ch == " ":
+            out.append("%s")
+        elif ch in special:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def get_current_activity(adb: AdbClient) -> dict[str, str]:
+    """Return current foreground package and activity."""
+    out = adb.shell(
+        "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity'",
+        check=False,
+    )
+    # Example: mResumedActivity: ActivityRecord{165a9d1 u0 com.bbk.launcher2/.Launcher t2 d0}
+    m = re.search(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.$./-]+)", out)
+    if not m:
+        out2 = adb.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", check=False)
+        m = re.search(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.$./-]+)", out2)
+    if m:
+        pkg = m.group(1)
+        act = m.group(2)
+        return {"package": pkg, "activity": act, "component": f"{pkg}/{act}"}
+    return {"package": "", "activity": "", "component": ""}
+
+
+def get_device_state(adb: AdbClient) -> dict[str, Any]:
+    """Collect compact device state in minimal ADB round-trips."""
+    serial = adb.resolve_serial()
+    props_out = adb.shell(
+        "echo MODEL=$(getprop ro.product.model);"
+        "echo ANDROID=$(getprop ro.build.version.release);"
+        "echo SDK=$(getprop ro.build.version.sdk);"
+        "wm size;"
+        "dumpsys power | grep -E 'mWakefulness=|Display Power: state=' | head -n 4;"
+        "dumpsys battery | grep -E 'level:|status:|USB powered:|AC powered:' | head -n 6;"
+        "dumpsys input_method | grep -E 'mInputShown=' | head -n 2",
+        check=False,
+    )
+
+    model = ""
+    android_ver = ""
+    sdk = ""
+    width, height = 0, 0
+    wakefulness = ""
+    display_state = ""
+    battery_level: int | None = None
+    keyboard_visible = False
+
+    for line in props_out.splitlines():
+        s = line.strip()
+        if s.startswith("MODEL="):
+            model = s.split("=", 1)[1].strip()
+        elif s.startswith("ANDROID="):
+            android_ver = s.split("=", 1)[1].strip()
+        elif s.startswith("SDK="):
+            sdk = s.split("=", 1)[1].strip()
+        elif "Override size:" in s or ("Physical size:" in s and width == 0):
+            m = re.search(r"(\d+)x(\d+)", s)
+            if m:
+                width, height = int(m.group(1)), int(m.group(2))
+        elif "mWakefulness=" in s:
+            m = re.search(r"mWakefulness=(\w+)", s)
+            if m:
+                wakefulness = m.group(1)
+        elif "Display Power:" in s:
+            m = re.search(r"state=(\w+)", s)
+            if m:
+                display_state = m.group(1)
+        elif s.startswith("level:"):
+            m = re.search(r"(\d+)", s)
+            if m:
+                battery_level = int(m.group(1))
+        elif "mInputShown=" in s:
+            keyboard_visible = "mInputShown=true" in s
+
+    current = get_current_activity(adb)
+    return {
+        "serial": serial,
+        "model": model,
+        "android": android_ver,
+        "sdk": sdk,
+        "screen": [width, height],
+        "wakefulness": wakefulness,
+        "display": display_state,
+        "battery": battery_level,
+        "keyboard_visible": keyboard_visible,
+        "foreground": current,
+    }
+
+
+def tap(adb: AdbClient, target: str, *, fresh: bool = False, index: int = 0) -> dict[str, Any]:
+    x, y, elem = resolve_target(adb, target, fresh=fresh, index=index)
+    fc = ensure_fast_client(adb)
+    fc.click(x, y)
+    return {
+        "action": "tap",
+        "target": target,
+        "x": x,
+        "y": y,
+        "element": elem.to_dict() if elem else None,
+    }
+
+
+def longpress(
+    adb: AdbClient, target: str, *, duration_ms: int = 800, fresh: bool = False, index: int = 0
+) -> dict[str, Any]:
+    x, y, elem = resolve_target(adb, target, fresh=fresh, index=index)
+    fc = ensure_fast_client(adb)
+    fc.swipe(x, y, x, y, duration_ms=duration_ms)
+    return {
+        "action": "longpress",
+        "target": target,
+        "x": x,
+        "y": y,
+        "duration_ms": duration_ms,
+        "element": elem.to_dict() if elem else None,
+    }
+
+
+def press_key(adb: AdbClient, key: str) -> dict[str, Any]:
+    k = key.strip().lower()
+    if k.isdigit():
+        code = int(k)
+        key_name = k
+    elif k in KEY_MAP:
+        code = KEY_MAP[k]
+        key_name = k
+    elif k.upper().startswith("KEYCODE_"):
+        adb.shell(f"input keyevent {k.upper()}")
+        return {"action": "key", "key": k.upper(), "code": None}
+    else:
+        known = ", ".join(sorted(KEY_MAP.keys()))
+        raise AdbError(f"Unknown key {key!r}. Use a numeric keycode, KEYCODE_*, or one of: {known}")
+    fc = ensure_fast_client(adb)
+    fc.press_key_code(code)
+    return {"action": "key", "key": key_name, "code": code}
+
+
+def type_text(
+    adb: AdbClient,
+    text: str,
+    *,
+    target: str | None = None,
+    clear: bool = False,
+    enter: bool = False,
+    fresh: bool = False,
+) -> dict[str, Any]:
+    tapped: dict[str, Any] | None = None
+    if target:
+        tapped = tap(adb, target, fresh=fresh)
+        time.sleep(0.25)
+
+    if clear:
+        # Move to end, select all (Ctrl+A on API 28+ or repeated DEL fallback)
+        adb.shell("input keyevent 123")
+        adb.shell("input keycombination 113 29", check=False)
+        adb.shell("input keyevent 67")
+        # Also clear remaining characters safely if keycombination unsupported
+        adb.shell("input keyevent --longpress 67", check=False)
+
+    if text:
+        escaped = _escape_android_input_text(text)
+        adb.shell(f"input text {escaped}")
+
+    if enter:
+        adb.shell("input keyevent 66")
+
+    return {
+        "action": "type",
+        "text": text,
+        "target": target,
+        "tapped": tapped,
+        "cleared": clear,
+        "enter": enter,
+    }
+
+
+def swipe(
+    adb: AdbClient,
+    spec: str,
+    *,
+    duration_ms: int = 300,
+    distance: float = 0.6,
+    scroll_semantics: bool = False,
+) -> dict[str, Any]:
+    """Swipe by direction (up/down/left/right) or raw x1,y1,x2,y2."""
+    m = SWIPE_COORD_RE.match(spec)
+    if m:
+        x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
+    else:
+        direction = spec.strip().lower()
+        if scroll_semantics:
+            # `scroll down` means view content further down -> drag finger UP
+            flip = {"down": "up", "up": "down", "right": "left", "left": "right"}
+            if direction not in flip:
+                raise AdbError(f"Invalid scroll direction {spec!r}. Use: up, down, left, right.")
+            direction = flip[direction]
+
+        fc = ensure_fast_client(adb)
+        info = fc.device_info()
+        w = int(info.get("displayWidth", 0))
+        h = int(info.get("displayHeight", 0))
+        if w <= 0 or h <= 0:
+            w, h = adb.screen_size()
+        frac = max(0.1, min(0.9, distance))
+        cx, cy = w // 2, int(h * 0.48) if scroll_semantics else h // 2
+        dx = int(w * frac / 2)
+        dy = int(h * min(frac, 0.52) / 2) if scroll_semantics else int(h * frac / 2)
+
+        if direction == "up":
+            x1, y1, x2, y2 = cx, cy + dy, cx, cy - dy
+        elif direction == "down":
+            x1, y1, x2, y2 = cx, cy - dy, cx, cy + dy
+        elif direction == "left":
+            x1, y1, x2, y2 = cx + dx, cy, cx - dx, cy
+        elif direction == "right":
+            x1, y1, x2, y2 = cx - dx, cy, cx + dx, cy
+        else:
+            raise AdbError(
+                f"Invalid swipe spec {spec!r}. Use up|down|left|right or x1,y1,x2,y2."
+            )
+
+    fc = ensure_fast_client(adb)
+    fc.swipe(x1, y1, x2, y2, duration_ms=duration_ms)
+    return {
+        "action": "scroll" if scroll_semantics else "swipe",
+        "spec": spec,
+        "from": [x1, y1],
+        "to": [x2, y2],
+        "duration_ms": duration_ms,
+    }
+
+
+def list_apps(
+    adb: AdbClient, *, third_party: bool = False, query: str | None = None
+) -> list[str]:
+    flag = "-3" if third_party else ""
+    out = adb.shell(f"pm list packages {flag}".strip())
+    pkgs: list[str] = []
+    ql = (query or "").strip().lower()
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            pkg = line[len("package:") :].strip()
+            if not ql or ql in pkg.lower():
+                pkgs.append(pkg)
+    pkgs.sort()
+    return pkgs
+
+
+def open_target(adb: AdbClient, target: str) -> dict[str, Any]:
+    """Open a URL, package/activity component, exact package, or fuzzy package query."""
+    t = target.strip()
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", t):
+        out = adb.shell(f'am start -a android.intent.action.VIEW -d "{t}"')
+        return {"action": "open", "kind": "url", "target": t, "output": out.strip()}
+
+    if "/" in t and not t.startswith("/"):
+        out = adb.shell(f"am start -n {t}")
+        return {"action": "open", "kind": "component", "target": t, "output": out.strip()}
+
+    # Check exact or fuzzy package match
+    all_pkgs = list_apps(adb)
+    pkg = ""
+    if t in all_pkgs:
+        pkg = t
+    else:
+        tl = t.lower()
+        matches = [p for p in all_pkgs if tl in p.lower()]
+        # Prefer exact suffix match like ".whatsapp" or ".settings"
+        suffix = [p for p in matches if p.lower().endswith("." + tl) or p.lower().endswith(tl)]
+        if len(suffix) == 1:
+            pkg = suffix[0]
+        elif len(matches) == 1:
+            pkg = matches[0]
+        elif suffix:
+            pkg = sorted(suffix, key=len)[0]
+        elif matches:
+            pkg = sorted(matches, key=len)[0]
+        else:
+            raise AdbError(f"No installed package matching {target!r}. Run `agb apps --filter {target}`.")
+
+    out = adb.shell(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", check=False)
+    if "No activities found to run" in out:
+        # Fallback: resolve launchable activity
+        resolved = adb.shell(
+            f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}",
+            check=False,
+        )
+        comp = next((ln.strip() for ln in resolved.splitlines() if "/" in ln), "")
+        if comp:
+            out = adb.shell(f"am start -n {comp}")
+        else:
+            raise AdbError(f"Package {pkg} has no launchable activity.")
+
+    return {"action": "open", "kind": "app", "package": pkg, "output": out.strip()}
+
+
+def close_app(adb: AdbClient, package: str) -> dict[str, Any]:
+    adb.shell(f"am force-stop {package}")
+    return {"action": "close", "package": package}
+
+
+def get_notifications(adb: AdbClient, *, limit: int = 25) -> list[dict[str, str]]:
+    """Parse active notifications from dumpsys notification."""
+    out = adb.shell("dumpsys notification --noredact", check=False)
+    if "Unknown option" in out or not out.strip():
+        out = adb.shell("dumpsys notification", check=False)
+
+    notifs: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+
+    for raw in out.splitlines():
+        line = raw.strip()
+        m_rec = re.match(r"NotificationRecord\([^)]*pkg=([^\s]+)[^)]*key=([^\s)]+)", line)
+        if m_rec:
+            if cur and (cur.get("title") or cur.get("text")):
+                notifs.append(cur)
+                if len(notifs) >= limit:
+                    break
+            cur = {"package": m_rec.group(1), "key": m_rec.group(2), "title": "", "text": ""}
+            continue
+        if cur is None:
+            continue
+        if line.startswith("android.title="):
+            cur["title"] = _clean_notif_val(line.split("=", 1)[1])
+        elif line.startswith("android.text="):
+            cur["text"] = _clean_notif_val(line.split("=", 1)[1])
+        elif line.startswith("android.bigText=") and not cur["text"]:
+            cur["text"] = _clean_notif_val(line.split("=", 1)[1])
+
+    if cur and (cur.get("title") or cur.get("text")) and len(notifs) < limit:
+        notifs.append(cur)
+
+    return notifs
+
+
+def _clean_notif_val(val: str) -> str:
+    # Strip Java type wrappers like String (foo) or SpannableString (foo)
+    m = re.match(r"^[A-Za-z0-9_$.]+\s*\((.*)\)$", val.strip())
+    return m.group(1).strip() if m else val.strip()
+
+
+def clipboard_op(adb: AdbClient, set_text: str | None = None) -> dict[str, Any]:
+    """Read or set clipboard using Android `cmd clipboard` (API 29+) with graceful fallback."""
+    if set_text is not None:
+        safe = set_text.replace("'", "'\"'\"'")
+        out = adb.shell(f"cmd clipboard set '{safe}'", check=False)
+        if "Unknown command" in out or "Can't find service" in out or "not found" in out.lower():
+            # Try service call / broadcast fallback info
+            raise AdbError(
+                f"Device Android shell does not support `cmd clipboard set`: {out.strip()}"
+            )
+        return {"action": "clipboard", "op": "set", "text": set_text}
+
+    out = adb.shell("cmd clipboard get", check=False)
+    if "Unknown command" in out or "Can't find service" in out or "not found" in out.lower():
+        raise AdbError(
+            f"Device Android shell does not support `cmd clipboard get` on this Android version: {out.strip()}"
+        )
+    return {"action": "clipboard", "op": "get", "text": out.strip()}
+
+
+def wait_for_element(
+    adb: AdbClient,
+    query: str,
+    *,
+    timeout: float = 10.0,
+    interval: float = 0.6,
+    gone: bool = False,
+) -> dict[str, Any]:
+    """Poll UI hierarchy until an element matching `query` appears (or disappears if `gone=True`)."""
+    deadline = time.monotonic() + timeout
+    attempts = 0
+    while True:
+        attempts += 1
+        snap = capture_snapshot(adb, save=True)
+        matches = find_elements(snap, query)
+        if gone and not matches:
+            return {
+                "action": "wait",
+                "query": query,
+                "gone": True,
+                "matched": True,
+                "attempts": attempts,
+            }
+        if not gone and matches:
+            return {
+                "action": "wait",
+                "query": query,
+                "gone": False,
+                "matched": True,
+                "attempts": attempts,
+                "element": matches[0].to_dict(),
+            }
+        if time.monotonic() >= deadline:
+            cond = "disappear" if gone else "appear"
+            raise AdbError(f"Timed out after {timeout:.1f}s waiting for {query!r} to {cond}")
+        time.sleep(interval)
+
+
+def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
+    """Execute a JSON list of actions sequentially."""
+    p = Path(script_path)
+    if not p.is_file():
+        raise AdbError(f"Script file not found: {p}", exit_code=2)
+    try:
+        steps = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise AdbError(f"Invalid JSON in {p}: {exc}", exit_code=2) from exc
+    if not isinstance(steps, list):
+        raise AdbError("Run script must be a JSON array of step objects.", exit_code=2)
+
+    results: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps, start=1):
+        if not isinstance(step, dict) or "action" not in step:
+            raise AdbError(f"Step {idx} must be an object with an 'action' key.", exit_code=2)
+        act = str(step["action"]).lower()
+        if act == "open":
+            res = open_target(adb, str(step["target"]))
+        elif act == "close":
+            res = close_app(adb, str(step["target"]))
+        elif act == "tap":
+            res = tap(adb, str(step["target"]), fresh=bool(step.get("fresh", False)))
+        elif act == "longpress":
+            res = longpress(
+                adb,
+                str(step["target"]),
+                duration_ms=int(step.get("ms", 800)),
+                fresh=bool(step.get("fresh", False)),
+            )
+        elif act == "type":
+            res = type_text(
+                adb,
+                str(step["text"]),
+                target=step.get("target"),
+                clear=bool(step.get("clear", False)),
+                enter=bool(step.get("enter", False)),
+            )
+        elif act in {"swipe", "scroll"}:
+            res = swipe(
+                adb,
+                str(step.get("direction") or step.get("spec")),
+                duration_ms=int(step.get("ms", 300)),
+                distance=float(step.get("distance", 0.6)),
+                scroll_semantics=(act == "scroll"),
+            )
+        elif act == "key":
+            res = press_key(adb, str(step["key"]))
+        elif act == "wait":
+            res = wait_for_element(
+                adb,
+                str(step["query"]),
+                timeout=float(step.get("timeout", 10.0)),
+                interval=float(step.get("interval", 0.6)),
+                gone=bool(step.get("gone", False)),
+            )
+        elif act == "sleep":
+            secs = float(step.get("seconds", 1.0))
+            time.sleep(secs)
+            res = {"action": "sleep", "seconds": secs}
+        elif act in {"snapshot", "snap"}:
+            snap = capture_snapshot(adb, interactive_only=bool(step.get("interactive", False)))
+            res = {"action": "snapshot", "count": len(snap.elements), "package": snap.package}
+        elif act in {"screenshot", "shot"}:
+            snap = capture_snapshot(adb) if step.get("annotate") else None
+            res = save_screenshot(
+                adb,
+                out_path=step.get("out"),
+                annotate_snapshot=snap,
+                max_width=int(step.get("max_width", 0)),
+            )
+        else:
+            raise AdbError(f"Step {idx}: unsupported action {act!r}", exit_code=2)
+        results.append({"step": idx, **res})
+
+    return {"script": str(p), "completed": len(results), "results": results}

@@ -1,0 +1,311 @@
+"""Persistent on-device uiautomator2 JSON-RPC daemon backend for 10x faster agb operations."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from .adb import AdbClient, AdbError
+
+DEFAULT_DEVICE_PORT = 9008
+DEFAULT_LOCAL_PORT_BASE = 19008
+REMOTE_U2_PATH = "/data/local/tmp/u2.apk"
+REMOTE_U2_LOG = "/data/local/tmp/agb_u2.log"
+
+
+def _cache_dir() -> Path:
+    base = Path(os.environ.get("AGB_CACHE_DIR") or (Path.home() / ".agb" / "cache"))
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def _daemon_meta_path(serial: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", serial)
+    return _cache_dir() / f"{safe}.daemon.json"
+
+
+def _default_local_port(serial: str) -> int:
+    # Deterministic port in 19008..19999 per device serial
+    h = int(hashlib.sha1(serial.encode("utf-8")).hexdigest()[:4], 16)
+    return DEFAULT_LOCAL_PORT_BASE + (h % 900)
+
+
+def find_u2_apk() -> Path:
+    """Locate bundled u2.apk from AGB_U2_APK or installed uiautomator2 package."""
+    env_p = os.environ.get("AGB_U2_APK")
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    try:
+        import uiautomator2  # type: ignore
+
+        p = Path(uiautomator2.__file__).parent / "assets" / "u2.apk"
+        if p.is_file():
+            return p
+    except Exception:
+        pass
+    # Also check sibling .venv next to agb package
+    pkg_root = Path(__file__).resolve().parent.parent
+    candidate = pkg_root / ".venv" / "Lib" / "site-packages" / "uiautomator2" / "assets" / "u2.apk"
+    if candidate.is_file():
+        return candidate
+    raise AdbError(
+        "u2.apk not found. Install uiautomator2 (`uv pip install uiautomator2`) or set AGB_U2_APK.",
+        exit_code=2,
+    )
+
+
+class FastClient:
+    """Zero-subprocess HTTP JSON-RPC client talking directly to forwarded u2.apk on 127.0.0.1."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_LOCAL_PORT_BASE, serial: str = ""):
+        self.host = host
+        self.port = port
+        self.serial = serial
+
+    def _request(
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0
+    ) -> bytes:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        headers = {
+            "User-Agent": "agb-fast",
+            "Accept-Encoding": "",
+            "Content-Type": "application/json",
+        }
+        try:
+            payload = json.dumps(body).encode("utf-8") if body is not None else None
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            if resp.status != 200:
+                raise AdbError(f"Fast daemon HTTP {resp.status}: {data.decode('utf-8', 'replace')[:200]}")
+            return data
+        except AdbError:
+            raise
+        except Exception as exc:
+            raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {exc}") from exc
+        finally:
+            conn.close()
+
+    def ping(self, *, timeout: float = 1.0) -> tuple[bool, float]:
+        t0 = time.perf_counter()
+        try:
+            raw = self._request("GET", "/ping", timeout=timeout)
+            ok = b"pong" in raw.lower()
+            return ok, (time.perf_counter() - t0) * 1000.0
+        except AdbError:
+            return False, (time.perf_counter() - t0) * 1000.0
+
+    def rpc(self, method: str, params: Any = None, *, timeout: float = 10.0) -> Any:
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": [] if params is None else params,
+        }
+        raw = self._request("POST", "/jsonrpc/0", body=body, timeout=timeout)
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError as exc:
+            raise AdbError(f"Invalid JSON-RPC response from fast daemon: {exc}") from exc
+        if "error" in data and data["error"]:
+            msg = data["error"].get("message", str(data["error"]))
+            raise AdbError(f"Fast daemon RPC error ({method}): {msg}")
+        return data.get("result")
+
+    def device_info(self) -> dict[str, Any]:
+        res = self.rpc("deviceInfo", [], timeout=3.0)
+        return res if isinstance(res, dict) else {}
+
+    def dump_hierarchy(self, *, compressed: bool = False, max_depth: int = 50) -> str:
+        res = self.rpc("dumpWindowHierarchy", [compressed, int(max_depth)], timeout=12.0)
+        if not isinstance(res, str) or "<hierarchy" not in res:
+            raise AdbError("Fast daemon dumpWindowHierarchy returned empty/invalid XML")
+        return res
+
+    def click(self, x: int, y: int) -> bool:
+        return bool(self.rpc("click", [int(x), int(y)], timeout=5.0))
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, *, duration_ms: int = 300) -> bool:
+        # uiautomator2 swipe uses steps (~5ms per step)
+        steps = max(4, min(200, int(duration_ms / 5)))
+        return bool(self.rpc("swipe", [int(x1), int(y1), int(x2), int(y2), steps], timeout=8.0))
+
+    def press_key_code(self, code: int) -> bool:
+        return bool(self.rpc("pressKeyCode", [int(code)], timeout=5.0))
+
+    def screenshot_bytes(self) -> bytes:
+        res = self.rpc("takeScreenshot", [1, 100], timeout=10.0)
+        if isinstance(res, str) and res:
+            return base64.b64decode(res)
+        raise AdbError("Fast daemon takeScreenshot returned empty result")
+
+
+def load_daemon_meta(serial: str | None = None) -> dict[str, Any] | None:
+    """Load saved daemon metadata for a serial (or the single active daemon if serial omitted)."""
+    if isinstance(serial, str) and serial:
+        p = _daemon_meta_path(serial)
+        if not p.is_file():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    # No explicit serial: if exactly one daemon file exists, use it without even calling adb!
+    files = list(_cache_dir().glob("*.daemon.json"))
+    if len(files) == 1:
+        try:
+            return json.loads(files[0].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def get_fast_client(serial: str | None = None) -> FastClient | None:
+    """Return a live FastClient if the persistent daemon is already running, else None."""
+    meta = load_daemon_meta(serial)
+    if not meta:
+        return None
+    port = int(meta.get("local_port", 0))
+    if port <= 0:
+        return None
+    client = FastClient(host="127.0.0.1", port=port, serial=str(meta.get("serial", "")))
+    ok, _ = client.ping(timeout=0.35)
+    return client if ok else None
+
+
+def ensure_fast_client(adb: AdbClient) -> FastClient:
+    """Return a live FastClient, auto-starting the persistent on-device daemon if needed."""
+    fc = get_fast_client(adb._explicit_serial)
+    if fc is not None:
+        return fc
+    res = start_daemon(adb)
+    return FastClient(host="127.0.0.1", port=int(res["local_port"]), serial=str(res["serial"]))
+
+
+def start_daemon(
+    adb: AdbClient,
+    *,
+    local_port: int | None = None,
+    device_port: int = DEFAULT_DEVICE_PORT,
+    restart: bool = False,
+) -> dict[str, Any]:
+    """Push u2.apk if needed, start persistent on-device RPC server, and set up adb forward."""
+    serial = adb.resolve_serial()
+    lport = local_port or _default_local_port(serial)
+    client = FastClient(host="127.0.0.1", port=lport, serial=serial)
+
+    if not restart:
+        ok, ms = client.ping(timeout=0.5)
+        if ok:
+            _save_daemon_meta(serial, lport, device_port)
+            return {
+                "serial": serial,
+                "local_port": lport,
+                "device_port": device_port,
+                "status": "already_running",
+                "ping_ms": round(ms, 2),
+            }
+
+    if restart:
+        stop_daemon(adb)
+
+    apk_path = find_u2_apk()
+    local_size = apk_path.stat().st_size
+
+    # Push u2.apk only if missing or size differs
+    remote_stat = adb.shell(f"ls -l {REMOTE_U2_PATH} 2>/dev/null || true", check=False)
+    if str(local_size) not in remote_stat:
+        proc = adb.raw(["push", str(apk_path), REMOTE_U2_PATH], timeout=30.0)
+        if proc.returncode != 0:
+            raise AdbError(f"Failed to push u2.apk: {proc.stderr or proc.stdout}")
+
+    # Kill any stale u2 server on the same port and launch detached on-device
+    adb.shell("pkill -f com.github.uiautomator2.Console 2>/dev/null || true", check=False)
+    launch_cmd = (
+        f"nohup sh -c \"CLASSPATH='{REMOTE_U2_PATH}' app_process / "
+        f"com.github.uiautomator2.Console -p {device_port}\" "
+        f">{REMOTE_U2_LOG} 2>&1 </dev/null &"
+    )
+    adb.shell(launch_cmd, check=False)
+
+    # Set up TCP port forwarding
+    fwd = adb.raw(["forward", f"tcp:{lport}", f"tcp:{device_port}"], timeout=10.0)
+    if fwd.returncode != 0:
+        raise AdbError(f"adb forward failed: {fwd.stderr or fwd.stdout}")
+
+    # Wait for /ping -> pong
+    deadline = time.monotonic() + 8.0
+    ping_ms = 0.0
+    while time.monotonic() < deadline:
+        ok, ping_ms = client.ping(timeout=0.6)
+        if ok:
+            # Lower waitForIdleTimeout so animated apps (e.g., carousels) don't stall dumps
+            try:
+                cfg = client.rpc("getConfigurator", [], timeout=2.0)
+                if isinstance(cfg, dict):
+                    cfg["waitForIdleTimeout"] = 100
+                    client.rpc("setConfigurator", [cfg], timeout=2.0)
+            except Exception:
+                pass
+            _save_daemon_meta(serial, lport, device_port)
+            return {
+                "serial": serial,
+                "local_port": lport,
+                "device_port": device_port,
+                "status": "started",
+                "ping_ms": round(ping_ms, 2),
+            }
+        time.sleep(0.25)
+
+    log_tail = adb.shell(f"tail -n 20 {REMOTE_U2_LOG} 2>/dev/null || true", check=False).strip()
+    raise AdbError(f"Fast daemon failed to start within 8s. Device log:\n{log_tail}")
+
+
+def _save_daemon_meta(serial: str, local_port: int, device_port: int) -> None:
+    p = _daemon_meta_path(serial)
+    data = {
+        "serial": serial,
+        "local_port": local_port,
+        "device_port": device_port,
+        "started_at": time.time(),
+    }
+    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def stop_daemon(adb: AdbClient) -> dict[str, Any]:
+    """Stop the on-device u2 server and remove port forwarding & metadata."""
+    serial = adb.resolve_serial()
+    meta = load_daemon_meta(serial)
+    adb.shell("pkill -f com.github.uiautomator2.Console 2>/dev/null || true", check=False)
+    if meta and meta.get("local_port"):
+        adb.raw(["forward", "--remove", f"tcp:{meta['local_port']}"], timeout=10.0)
+    p = _daemon_meta_path(serial)
+    if p.is_file():
+        p.unlink(missing_ok=True)
+    return {"serial": serial, "status": "stopped"}
+
+
+def daemon_status(adb: AdbClient) -> dict[str, Any]:
+    """Check daemon status and ping latency."""
+    serial = adb.resolve_serial()
+    meta = load_daemon_meta(serial)
+    if not meta:
+        return {"serial": serial, "running": False, "local_port": None, "ping_ms": None}
+    port = int(meta.get("local_port", 0))
+    client = FastClient(host="127.0.0.1", port=port, serial=serial)
+    ok, ms = client.ping(timeout=1.0)
+    return {
+        "serial": serial,
+        "running": ok,
+        "local_port": port,
+        "device_port": meta.get("device_port", DEFAULT_DEVICE_PORT),
+        "ping_ms": round(ms, 2) if ok else None,
+    }

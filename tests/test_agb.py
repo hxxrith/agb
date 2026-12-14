@@ -1,0 +1,172 @@
+"""Unit tests for agb (Agent Bridge)."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from agb.actions import _escape_android_input_text, swipe
+from agb.adb import parse_devices_output
+from agb.annotate import save_screenshot
+from agb.cli import _extract_global_flags, main
+from agb.ui import (
+    find_elements,
+    load_snapshot,
+    parse_ui_xml,
+    resolve_target,
+    save_snapshot,
+)
+
+SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.settings" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][720,1544]">
+    <node index="1" text="Search settings" resource-id="com.android.settings:id/search_bar" class="android.widget.EditText" package="com.android.settings" content-desc="Search" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="true" password="false" selected="false" bounds="[40,100][680,180]" />
+    <node index="2" text="Network &amp; internet" resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[40,220][680,300]" />
+    <node index="3" text="Wi-Fi, mobile, hotspot" resource-id="android:id/summary" class="android.widget.TextView" package="com.android.settings" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[40,300][680,350]" />
+    <node index="4" text="" resource-id="com.android.settings:id/wifi_switch" class="android.widget.Switch" package="com.android.settings" content-desc="Wi-Fi toggle" checkable="true" checked="true" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[600,400][700,460]" />
+  </node>
+</hierarchy>
+"""
+
+
+def test_parse_devices_output():
+    raw = """List of devices attached
+ZH95Z9VGIVBIVOMR       device product:1904 model:vivo_1904 device:1904 transport_id:97
+emulator-5554          offline
+"""
+    devs = parse_devices_output(raw)
+    assert len(devs) == 2
+    assert devs[0].serial == "ZH95Z9VGIVBIVOMR"
+    assert devs[0].state == "device"
+    assert devs[0].model == "vivo_1904"
+    assert devs[1].serial == "emulator-5554"
+    assert devs[1].state == "offline"
+
+
+def test_parse_ui_xml_roles_and_filtering():
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1")
+    assert snap.package == "com.android.settings"
+    # FrameLayout excluded by default; 4 meaningful nodes included
+    assert len(snap.elements) == 4
+    assert snap.elements[0].ref == "@e1"
+    assert snap.elements[0].role == "input"
+    assert snap.elements[0].center == (360, 140)
+    assert snap.elements[3].role == "switch"
+    assert snap.elements[3].checked is True
+
+    snap_i = parse_ui_xml(SAMPLE_XML, serial="DEV1", interactive_only=True)
+    assert len(snap_i.elements) == 3  # summary TextView excluded
+
+    snap_all = parse_ui_xml(SAMPLE_XML, serial="DEV1", include_all=True)
+    assert len(snap_all.elements) == 5  # FrameLayout included
+
+
+def test_find_elements_modes():
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1")
+    assert find_elements(snap, "@e2")[0].text == "Network & internet"
+    assert find_elements(snap, "id:search_bar")[0].ref == "@e1"
+    assert find_elements(snap, "desc:Wi-Fi toggle")[0].ref == "@e4"
+    assert find_elements(snap, "role:input")[0].ref == "@e1"
+    assert find_elements(snap, "network")[0].ref == "@e2"
+
+
+def test_snapshot_cache_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1")
+    save_snapshot(snap)
+    loaded = load_snapshot("DEV1")
+    assert loaded is not None
+    assert loaded.serial == "DEV1"
+    assert len(loaded.elements) == 4
+    assert loaded.by_ref("@e4").checked is True
+
+
+def test_resolve_target_coords_and_ref(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1")
+    save_snapshot(snap)
+
+    fake_adb = MagicMock()
+    fake_adb.resolve_serial.return_value = "DEV1"
+    fake_fc = MagicMock(serial="DEV1")
+    monkeypatch.setattr("agb.ui.ensure_fast_client", lambda adb: fake_fc)
+
+    x, y, el = resolve_target(fake_adb, "120,340")
+    assert (x, y, el) == (120, 340, None)
+
+    x, y, el = resolve_target(fake_adb, "@e1")
+    assert (x, y) == (360, 140)
+    assert el is not None and el.short_id == "search_bar"
+
+
+def test_escape_android_input_text():
+    assert _escape_android_input_text("hello world") == "hello%sworld"
+    assert _escape_android_input_text("a&b;c") == r"a\&b\;c"
+
+
+def test_swipe_and_scroll_semantics(monkeypatch):
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.device_info.return_value = {"displayWidth": 1000, "displayHeight": 2000}
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+
+    res_swipe = swipe(fake_adb, "up", duration_ms=300, distance=0.5, scroll_semantics=False)
+    assert res_swipe["from"] == [500, 1500]
+    assert res_swipe["to"] == [500, 500]
+    assert fake_fc.swipe.called
+
+    # scroll down drags finger UP (y decreases) while staying clear of sticky header/footer bars
+    res_scroll = swipe(fake_adb, "down", duration_ms=350, distance=0.5, scroll_semantics=True)
+    assert res_scroll["from"][1] > res_scroll["to"][1]
+    assert 200 <= res_scroll["to"][1] < res_scroll["from"][1] <= 1600
+
+
+def test_extract_global_flags():
+    serial, as_json, rest = _extract_global_flags(["snapshot", "--json", "-s", "ABC"])
+    assert serial == "ABC"
+    assert as_json is True
+    assert rest == ["snapshot"]
+
+    # Passthrough after `adb` must NOT strip flags
+    serial2, as_json2, rest2 = _extract_global_flags(["-s", "ABC", "adb", "shell", "-x", "--json"])
+    assert serial2 == "ABC"
+    assert as_json2 is False
+    assert rest2 == ["adb", "shell", "-x", "--json"]
+
+
+def test_annotated_screenshot(tmp_path, monkeypatch):
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (720, 1544), color=(30, 30, 30)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.screenshot_bytes.return_value = png_bytes
+    monkeypatch.setattr("agb.annotate.ensure_fast_client", lambda adb: fake_fc)
+
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1")
+    out_file = tmp_path / "shot.png"
+    info = save_screenshot(
+        fake_adb,
+        out_path=out_file,
+        annotate_snapshot=snap,
+        interactive_only=True,
+        max_width=360,
+    )
+    assert out_file.is_file()
+    assert info["annotated"] is True
+    assert info["annotated_elements"] == 3
+    assert info["width"] == 360
+
+
+def test_cli_version(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert "agb 0.2.0" in capsys.readouterr().out

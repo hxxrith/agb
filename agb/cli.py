@@ -1,0 +1,473 @@
+"""Command-line interface for agb (Agent Bridge)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any, Sequence
+
+from . import __version__
+from .actions import (
+    clipboard_op,
+    close_app,
+    get_current_activity,
+    get_device_state,
+    get_notifications,
+    list_apps,
+    longpress,
+    open_target,
+    press_key,
+    run_script,
+    swipe,
+    tap,
+    type_text,
+    wait_for_element,
+)
+from .adb import AdbClient, AdbError
+from .annotate import save_screenshot
+from .fast import daemon_status, start_daemon, stop_daemon
+from .ui import capture_snapshot, find_elements, load_snapshot
+
+
+def _emit(payload: Any, *, as_json: bool, text: str | None = None) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif text is not None:
+        print(text)
+
+
+def _extract_global_flags(argv: Sequence[str]) -> tuple[str | None, bool, list[str]]:
+    """Allow -s/--serial and --json anywhere before or after subcommands (except after `adb`/`shell`)."""
+    serial: str | None = None
+    as_json = False
+    rest: list[str] = []
+    i = 0
+    passthrough = False
+    while i < len(argv):
+        tok = argv[i]
+        if not passthrough and tok in {"adb", "shell"}:
+            passthrough = True
+            rest.append(tok)
+            i += 1
+            continue
+        if not passthrough and tok == "--json":
+            as_json = True
+            i += 1
+            continue
+        if not passthrough and tok in {"-s", "--serial"}:
+            if i + 1 >= len(argv):
+                raise AdbError("Missing value for -s/--serial", exit_code=2)
+            serial = argv[i + 1]
+            i += 2
+            continue
+        if not passthrough and tok.startswith("--serial="):
+            serial = tok.split("=", 1)[1]
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return serial, as_json, rest
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agb",
+        description="agb (Agent Bridge) — adb-like CLI for AI agents to inspect and control Android apps.",
+    )
+    p.add_argument("-s", "--serial", help="Target device serial (or set AGB_SERIAL)")
+    p.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p.add_argument("-V", "--version", action="version", version=f"agb {__version__}")
+
+    sub = p.add_subparsers(dest="command", metavar="<command>")
+
+    # Observation
+    sub.add_parser("devices", help="List connected Android devices")
+    sub.add_parser("state", help="Show compact device state (foreground app, screen, battery, keyboard)")
+    sub.add_parser("current", help="Show current foreground package/activity")
+
+    p_snap = sub.add_parser("snapshot", aliases=["snap"], help="Capture semantic UI tree with @e1/@e2 refs")
+    p_snap.add_argument("-i", "--interactive", action="store_true", help="Only interactive elements")
+    p_snap.add_argument("-a", "--all", action="store_true", help="Include layout containers")
+    p_snap.add_argument("--max", type=int, default=200, help="Max elements to return (default 200)")
+    p_snap.add_argument("--compressed", action="store_true", help="Use uiautomator --compressed")
+
+    p_find = sub.add_parser("find", help="Search UI elements by text, id:<res>, desc:<str>, role:<r>, class:<c>")
+    p_find.add_argument("query", help="Search query")
+    p_find.add_argument("--cached", action="store_true", help="Search last cached snapshot without re-dumping")
+
+    p_shot = sub.add_parser("screenshot", aliases=["shot"], help="Capture PNG screenshot (optional @eN boxes)")
+    p_shot.add_argument("-o", "--out", help="Output PNG path (default: temp file)")
+    p_shot.add_argument("--annotate", action="store_true", help="Overlay @eN Set-of-Mark bounding boxes")
+    p_shot.add_argument("--all", action="store_true", help="Annotate non-interactive elements too")
+    p_shot.add_argument("--max-width", type=int, default=0, help="Resize width (e.g. 720 or 1080) for vision models")
+
+    p_notif = sub.add_parser("notifications", aliases=["notifs"], help="List active notifications")
+    p_notif.add_argument("--limit", type=int, default=25, help="Max notifications to show")
+
+    p_clip = sub.add_parser("clipboard", aliases=["clip"], help="Get or set device clipboard")
+    p_clip.add_argument("text", nargs="?", help="Text to set (omit to read clipboard)")
+
+    # Interaction
+    p_tap = sub.add_parser("tap", help="Tap @eN ref, text, id:<res>, or x,y coordinates")
+    p_tap.add_argument("target", help="Target (@e3, 'Settings', id:search, or 360,800)")
+    p_tap.add_argument("--fresh", action="store_true", help="Force fresh UI dump before resolving")
+    p_tap.add_argument("--index", type=int, default=0, help="Match index if multiple elements match")
+
+    p_lp = sub.add_parser("longpress", help="Long-press @eN ref, text, id:<res>, or x,y")
+    p_lp.add_argument("target", help="Target element or x,y")
+    p_lp.add_argument("--ms", type=int, default=800, help="Hold duration in ms (default 800)")
+    p_lp.add_argument("--fresh", action="store_true", help="Force fresh UI dump")
+    p_lp.add_argument("--index", type=int, default=0, help="Match index")
+
+    p_type = sub.add_parser("type", help="Type text into focused input or specified target")
+    p_type.add_argument("text", help="Text to type")
+    p_type.add_argument("-t", "--target", help="Tap this target (@eN, text, id:..., x,y) before typing")
+    p_type.add_argument("--clear", action="store_true", help="Clear existing text before typing")
+    p_type.add_argument("--enter", action="store_true", help="Press Enter after typing")
+    p_type.add_argument("--fresh", action="store_true", help="Force fresh UI dump for --target")
+
+    p_swipe = sub.add_parser("swipe", help="Swipe finger (up|down|left|right or x1,y1,x2,y2)")
+    p_swipe.add_argument("spec", help="Direction (up|down|left|right) or x1,y1,x2,y2")
+    p_swipe.add_argument("--ms", type=int, default=300, help="Duration in ms (default 300)")
+    p_swipe.add_argument("--distance", type=float, default=0.6, help="Screen fraction 0.1-0.9 (default 0.6)")
+
+    p_scroll = sub.add_parser("scroll", help="Scroll viewport (down|up|left|right)")
+    p_scroll.add_argument("direction", choices=["up", "down", "left", "right"], help="Viewport scroll direction")
+    p_scroll.add_argument("--ms", type=int, default=350, help="Duration in ms (default 350)")
+    p_scroll.add_argument("--distance", type=float, default=0.6, help="Screen fraction 0.1-0.9 (default 0.6)")
+
+    p_key = sub.add_parser("key", help="Send semantic key (back, home, enter, ...) or Android keycode")
+    p_key.add_argument("name", help="Key name or numeric keycode")
+
+    for short_key in ("back", "home", "recents", "wake", "sleep"):
+        sub.add_parser(short_key, help=f"Press {short_key} key")
+
+    # Apps
+    p_apps = sub.add_parser("apps", help="List installed app packages")
+    p_apps.add_argument("-3", "--third-party", action="store_true", help="Only user-installed apps")
+    p_apps.add_argument("-f", "--filter", help="Case-insensitive package name filter")
+
+    p_open = sub.add_parser("open", help="Open app by package/fuzzy name, pkg/activity, or URL")
+    p_open.add_argument("target", help="Package name, fuzzy app name, pkg/activity, or URL")
+
+    p_close = sub.add_parser("close", help="Force-stop an app package")
+    p_close.add_argument("package", help="Package name to force-stop")
+
+    # Sync & macros
+    p_wait = sub.add_parser("wait", help="Wait until UI element appears (or disappears with --gone)")
+    p_wait.add_argument("query", help="Element query (text, id:..., desc:..., role:...)")
+    p_wait.add_argument("--timeout", type=float, default=10.0, help="Timeout in seconds (default 10)")
+    p_wait.add_argument("--interval", type=float, default=0.6, help="Poll interval in seconds (default 0.6)")
+    p_wait.add_argument("--gone", action="store_true", help="Wait for element to disappear")
+
+    p_run = sub.add_parser("run", help="Run a JSON sequence of actions from a file")
+    p_run.add_argument("script", help="Path to JSON step list")
+
+    # Persistent RPC daemon (auto-started on demand)
+    p_daemon = sub.add_parser("daemon", help="Manage persistent on-device RPC daemon")
+    p_daemon.add_argument(
+        "daemon_action",
+        choices=["start", "stop", "restart", "status"],
+        help="start | stop | restart | status",
+    )
+    p_daemon.add_argument("--port", type=int, default=0, help="Local forwarded TCP port (default: auto)")
+
+    # Passthrough
+    p_shell = sub.add_parser("shell", help="Run raw adb shell command")
+    p_shell.add_argument("cmd", nargs=argparse.REMAINDER, help="Shell command")
+
+    p_adb = sub.add_parser("adb", help="Raw passthrough to underlying adb")
+    p_adb.add_argument("args", nargs=argparse.REMAINDER, help="Raw adb arguments")
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    try:
+        serial, as_json, cleaned_argv = _extract_global_flags(raw_argv)
+    except AdbError as exc:
+        if "--json" in raw_argv:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+    parser = build_parser()
+    if not cleaned_argv:
+        parser.print_help()
+        return 0
+
+    # Handle raw `adb` passthrough before argparse touches flags like `-e`/`-d`/`-p`
+    if cleaned_argv[0] == "adb":
+        try:
+            adb = AdbClient(serial=serial)
+            proc = adb.raw(cleaned_argv[1:])
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+            return proc.returncode
+        except AdbError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return exc.exit_code
+
+    args = parser.parse_args(cleaned_argv)
+    if args.serial:
+        serial = args.serial
+    if args.json:
+        as_json = True
+
+    try:
+        adb = AdbClient(serial=serial)
+        cmd = args.command
+
+        if cmd == "devices":
+            devs = adb.list_devices()
+            payload = {"ok": True, "devices": [d.to_dict() for d in devs]}
+            lines = [
+                f"{d.serial}\t{d.state}\tmodel={d.model or '-'}\tdevice={d.device or '-'}"
+                for d in devs
+            ]
+            _emit(payload, as_json=as_json, text="\n".join(lines) if lines else "No devices connected.")
+            return 0
+
+        if cmd == "state":
+            st = get_device_state(adb)
+            fg = st["foreground"]["component"] or "(unknown)"
+            text = (
+                f"device={st['serial']} ({st['model']}, Android {st['android']} SDK {st['sdk']})\n"
+                f"screen={st['screen'][0]}x{st['screen'][1]} display={st['display']} wake={st['wakefulness']} "
+                f"battery={st['battery']}% keyboard={'open' if st['keyboard_visible'] else 'closed'}\n"
+                f"foreground={fg}"
+            )
+            _emit({"ok": True, **st}, as_json=as_json, text=text)
+            return 0
+
+        if cmd == "current":
+            cur = get_current_activity(adb)
+            _emit({"ok": True, **cur}, as_json=as_json, text=cur["component"] or "(unknown)")
+            return 0
+
+        if cmd in {"snapshot", "snap"}:
+            snap = capture_snapshot(
+                adb,
+                interactive_only=args.interactive,
+                include_all=args.all,
+                max_elements=args.max,
+                compressed=args.compressed,
+                save=True,
+            )
+            header = f"# snapshot serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+            lines = [header, *(e.format_line() for e in snap.elements)]
+            _emit({"ok": True, **snap.to_dict()}, as_json=as_json, text="\n".join(lines))
+            return 0
+
+        if cmd == "find":
+            serial_id = adb.resolve_serial()
+            snap = load_snapshot(serial_id) if args.cached else None
+            if snap is None:
+                snap = capture_snapshot(adb, save=True)
+            matches = find_elements(snap, args.query)
+            payload = {
+                "ok": True,
+                "query": args.query,
+                "count": len(matches),
+                "matches": [m.to_dict() for m in matches],
+            }
+            lines = [m.format_line() for m in matches]
+            _emit(payload, as_json=as_json, text="\n".join(lines) if lines else f"No matches for {args.query!r}")
+            return 0 if matches else 1
+
+        if cmd in {"screenshot", "shot"}:
+            snap = None
+            if args.annotate:
+                snap = capture_snapshot(adb, save=True)
+            info = save_screenshot(
+                adb,
+                out_path=args.out,
+                annotate_snapshot=snap,
+                interactive_only=not args.all,
+                max_width=args.max_width,
+            )
+            if snap is not None:
+                info["snapshot_elements"] = len(snap.elements)
+            text = (
+                f"saved={info['path']} size={info['width']}x{info['height']}"
+                + (f" annotated={info['annotated_elements']}" if info["annotated"] else "")
+            )
+            _emit({"ok": True, **info}, as_json=as_json, text=text)
+            return 0
+
+        if cmd in {"notifications", "notifs"}:
+            notifs = get_notifications(adb, limit=args.limit)
+            lines = [
+                f"[{n['package']}] {n['title']}: {n['text']}".strip(": ")
+                for n in notifs
+            ]
+            _emit(
+                {"ok": True, "count": len(notifs), "notifications": notifs},
+                as_json=as_json,
+                text="\n".join(lines) if lines else "No active notifications.",
+            )
+            return 0
+
+        if cmd in {"clipboard", "clip"}:
+            res = clipboard_op(adb, set_text=args.text)
+            text = res["text"] if res["op"] == "get" else f"clipboard set ({len(res['text'])} chars)"
+            _emit({"ok": True, **res}, as_json=as_json, text=text)
+            return 0
+
+        if cmd == "tap":
+            res = tap(adb, args.target, fresh=args.fresh, index=args.index)
+            elem = res["element"]
+            label = f" {elem['ref']} {elem['text'] or elem['content_desc'] or elem['short_id']}" if elem else ""
+            _emit({"ok": True, **res}, as_json=as_json, text=f"tapped ({res['x']},{res['y']}){label}")
+            return 0
+
+        if cmd == "longpress":
+            res = longpress(adb, args.target, duration_ms=args.ms, fresh=args.fresh, index=args.index)
+            _emit(
+                {"ok": True, **res},
+                as_json=as_json,
+                text=f"longpressed ({res['x']},{res['y']}) {res['duration_ms']}ms",
+            )
+            return 0
+
+        if cmd == "type":
+            res = type_text(
+                adb,
+                args.text,
+                target=args.target,
+                clear=args.clear,
+                enter=args.enter,
+                fresh=args.fresh,
+            )
+            _emit({"ok": True, **res}, as_json=as_json, text=f"typed {len(args.text)} chars")
+            return 0
+
+        if cmd == "swipe":
+            res = swipe(adb, args.spec, duration_ms=args.ms, distance=args.distance, scroll_semantics=False)
+            _emit(
+                {"ok": True, **res},
+                as_json=as_json,
+                text=f"swiped {res['from']} -> {res['to']} ({res['duration_ms']}ms)",
+            )
+            return 0
+
+        if cmd == "scroll":
+            res = swipe(adb, args.direction, duration_ms=args.ms, distance=args.distance, scroll_semantics=True)
+            _emit(
+                {"ok": True, **res},
+                as_json=as_json,
+                text=f"scrolled {args.direction} ({res['from']} -> {res['to']})",
+            )
+            return 0
+
+        if cmd == "key":
+            res = press_key(adb, args.name)
+            _emit({"ok": True, **res}, as_json=as_json, text=f"key {res['key']}")
+            return 0
+
+        if cmd in {"back", "home", "recents", "wake", "sleep"}:
+            res = press_key(adb, cmd)
+            _emit({"ok": True, **res}, as_json=as_json, text=f"key {res['key']}")
+            return 0
+
+        if cmd == "apps":
+            pkgs = list_apps(adb, third_party=args.third_party, query=args.filter)
+            _emit(
+                {"ok": True, "count": len(pkgs), "packages": pkgs},
+                as_json=as_json,
+                text="\n".join(pkgs) if pkgs else "No matching packages.",
+            )
+            return 0
+
+        if cmd == "open":
+            res = open_target(adb, args.target)
+            target_label = res.get("package") or res.get("target")
+            _emit({"ok": True, **res}, as_json=as_json, text=f"opened {target_label}")
+            return 0
+
+        if cmd == "close":
+            res = close_app(adb, args.package)
+            _emit({"ok": True, **res}, as_json=as_json, text=f"closed {res['package']}")
+            return 0
+
+        if cmd == "wait":
+            res = wait_for_element(
+                adb,
+                args.query,
+                timeout=args.timeout,
+                interval=args.interval,
+                gone=args.gone,
+            )
+            if res["gone"]:
+                msg = f"gone: {args.query!r} (attempts={res['attempts']})"
+            else:
+                el = res["element"]
+                msg = f"found {el['ref']} {el['text'] or el['content_desc'] or el['short_id']} (attempts={res['attempts']})"
+            _emit({"ok": True, **res}, as_json=as_json, text=msg)
+            return 0
+
+        if cmd == "run":
+            res = run_script(adb, args.script)
+            _emit(
+                {"ok": True, **res},
+                as_json=as_json,
+                text=f"completed {res['completed']} steps from {res['script']}",
+            )
+            return 0
+
+        if cmd == "daemon":
+            act = args.daemon_action
+            if act in {"start", "restart"}:
+                res = start_daemon(
+                    adb,
+                    local_port=(args.port or None),
+                    restart=(act == "restart"),
+                )
+                text = (
+                    f"daemon {res['status']} serial={res['serial']} "
+                    f"127.0.0.1:{res['local_port']} -> device:{res['device_port']} "
+                    f"(ping={res['ping_ms']}ms)"
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0
+            if act == "stop":
+                res = stop_daemon(adb)
+                _emit({"ok": True, **res}, as_json=as_json, text=f"daemon stopped serial={res['serial']}")
+                return 0
+            if act == "status":
+                res = daemon_status(adb)
+                text = (
+                    f"daemon running serial={res['serial']} port={res['local_port']} ping={res['ping_ms']}ms"
+                    if res["running"]
+                    else f"daemon stopped serial={res['serial']}"
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0 if res["running"] else 1
+
+        if cmd == "shell":
+            cmd_str = " ".join(args.cmd).strip()
+            if not cmd_str:
+                raise AdbError("Usage: agb shell <command>", exit_code=2)
+            out = adb.shell(cmd_str, check=False)
+            _emit({"ok": True, "stdout": out}, as_json=as_json, text=out.rstrip("\r\n"))
+            return 0
+
+        parser.print_help()
+        return 0
+
+    except AdbError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

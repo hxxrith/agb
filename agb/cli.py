@@ -31,6 +31,7 @@ from .actions import (
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
+from .ocr import inspect_screen
 from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
 from .wifi import wifi_connect, wifi_disconnect, wifi_enable, wifi_pair, wifi_status
@@ -98,6 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--max", type=int, default=200, help="Max elements to return (default 200)")
     p_snap.add_argument("--tail", action="store_true", help="Keep the last --max elements (ideal for chats/logs)")
     p_snap.add_argument("--compressed", action="store_true", help="Use compressed UI hierarchy")
+
+    p_inspect = sub.add_parser(
+        "inspect",
+        aliases=["ocr", "see"],
+        help="Smart screen inspection: UI tree -> indra-ocr (default visual) -> gridded screenshot fallback",
+    )
+    p_inspect.add_argument("--ocr", action="store_true", help="Force indra-ocr even when UI tree is available")
+    p_inspect.add_argument("-i", "--interactive", action="store_true", help="Only interactive elements (UI tree mode)")
+    p_inspect.add_argument("-a", "--all", action="store_true", help="Include status bar / layout containers")
+    p_inspect.add_argument("--max", type=int, default=200, help="Max elements to return (default 200)")
+    p_inspect.add_argument("--tail", action="store_true", help="Keep last --max elements (UI tree mode)")
+    p_inspect.add_argument("--min-conf", type=float, default=0.55, help="Min indra-ocr confidence 0-1 (default 0.55)")
 
     p_find = sub.add_parser("find", help="Search UI elements by text, id:<res>, desc:<str>, role:<r>, class:<c>")
     p_find.add_argument("query", help="Search query")
@@ -323,10 +336,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             header = (
                 f"# snapshot serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
-                + (" webview_opaque=true (hint: use `agb screenshot --grid`)" if snap.webview_opaque else "")
+                + (" webview_opaque=true (hint: use `agb inspect` for indra-ocr)" if snap.webview_opaque else "")
             )
             lines = [header, *(e.format_line() for e in snap.elements)]
             _emit({"ok": True, **snap.to_dict()}, as_json=as_json, text="\n".join(lines))
+            return 0
+
+        if cmd in {"inspect", "ocr", "see"}:
+            force_ocr = bool(args.ocr or cmd == "ocr")
+            res = inspect_screen(
+                adb,
+                force_ocr=force_ocr,
+                interactive_only=args.interactive,
+                include_all=args.all,
+                max_elements=args.max,
+                tail=args.tail,
+                min_conf=args.min_conf,
+            )
+            mode = res["mode"]
+            if mode in {"ui_tree", "indra_ocr"}:
+                snap = res["snapshot"]
+                header = f"# inspect mode={mode} serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+                lines = [header, *(e.format_line() for e in snap.elements)]
+                _emit({"ok": True, "mode": mode, **snap.to_dict()}, as_json=as_json, text="\n".join(lines))
+                return 0
+            fb = res["fallback"]
+            text = (
+                f"# inspect mode=screenshot_fallback ocr_error={res.get('ocr_error', '')}\n"
+                f"saved={fb['path']} size={fb['width']}x{fb['height']} grid=on"
+            )
+            _emit(
+                {"ok": True, "mode": mode, "ocr_error": res.get("ocr_error", ""), "fallback": fb},
+                as_json=as_json,
+                text=text,
+            )
             return 0
 
         if cmd == "find":

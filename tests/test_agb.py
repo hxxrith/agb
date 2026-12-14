@@ -13,6 +13,7 @@ from agb.actions import _escape_android_input_text, hide_keyboard, run_script, s
 from agb.adb import AdbError, parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
+from agb.ocr import inspect_screen, parse_indra_json
 from agb.popup import detect_popup, dismiss_popups
 from agb.ui import (
     find_elements,
@@ -178,7 +179,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.5.0" in capsys.readouterr().out
+    assert "agb 0.6.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -395,3 +396,71 @@ def test_pause_command_in_do(capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "paused 0s" in out
+
+
+def test_parse_indra_json_filters_low_conf_and_status_bar():
+    raw = json.dumps(
+        {
+            "file": "shot.png",
+            "page": 0,
+            "lines": [
+                {"box": [20.0, 10.0, 120.0, 35.0], "text": "23:42", "conf": 0.99},
+                {"box": [50.0, 200.0, 150.0, 230.0], "text": "noise", "conf": 0.20},
+                {"box": [96.0, 520.0, 460.0, 560.0], "text": "KAMI IKUT NELAYAN", "conf": 0.99},
+                {"box": [290.0, 750.0, 400.0, 780.0], "text": "Subscribed", "conf": 0.98},
+            ],
+        }
+    )
+    snap = parse_indra_json(raw, serial="DEV1", package="com.android.chrome")
+    assert len(snap.elements) == 2
+    assert snap.elements[0].ref == "@e1"
+    assert snap.elements[0].role == "ocr"
+    assert snap.elements[0].text == "KAMI IKUT NELAYAN"
+    assert snap.elements[0].clickable is True
+    assert snap.elements[1].text == "Subscribed"
+
+
+def test_inspect_screen_uses_indra_ocr_for_opaque_webview(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    chrome_xml = """<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0">
+      <node text="m.youtube.com" resource-id="com.android.chrome:id/url_bar" class="android.widget.EditText" package="com.android.chrome" content-desc="" clickable="true" bounds="[120,60][520,140]" />
+      <node text="" resource-id="com.android.chrome:id/web" class="android.webkit.WebView" package="com.android.chrome" content-desc="" clickable="false" bounds="[0,168][720,1544]" />
+    </hierarchy>"""
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.dump_hierarchy.return_value = chrome_xml
+    monkeypatch.setattr("agb.ocr.ensure_fast_client", lambda adb: fake_fc)
+    monkeypatch.setattr("agb.ui.ensure_fast_client", lambda adb: fake_fc)
+
+    ocr_snap = parse_indra_json(
+        json.dumps({"lines": [{"box": [100, 400, 400, 450], "text": "Play Video", "conf": 0.98}]}),
+        serial="DEV1",
+        package="com.android.chrome",
+    )
+    monkeypatch.setattr("agb.ocr.run_indra_ocr", lambda *a, **kw: ocr_snap)
+
+    res = inspect_screen(fake_adb)
+    assert res["mode"] == "indra_ocr"
+    assert res["snapshot"].elements[0].text == "Play Video"
+
+
+def test_inspect_screen_falls_back_to_screenshot_when_ocr_fails(tmp_path, monkeypatch):
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (720, 1544), color=(15, 15, 15)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.screenshot_bytes.return_value = png_bytes
+    monkeypatch.setattr("agb.ocr.ensure_fast_client", lambda adb: fake_fc)
+    monkeypatch.setattr("agb.annotate.ensure_fast_client", lambda adb: fake_fc)
+    monkeypatch.setattr("agb.ocr.run_indra_ocr", MagicMock(side_effect=AdbError("indra-ocr missing")))
+
+    res = inspect_screen(fake_adb, force_ocr=True)
+    assert res["mode"] == "screenshot_fallback"
+    assert "indra-ocr missing" in res["ocr_error"]
+    assert res["fallback"]["grid"] is True
+    assert Path(res["fallback"]["path"]).is_file()
+    Path(res["fallback"]["path"]).unlink(missing_ok=True)

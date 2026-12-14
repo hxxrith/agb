@@ -12,6 +12,7 @@ from typing import Any
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import ensure_fast_client
+from .ocr import inspect_screen
 from .popup import dismiss_popups
 from .ui import (
     UiElement,
@@ -620,6 +621,19 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
                 max_elements=int(step.get("max", 200)),
             )
             res = {"action": "snapshot", "count": len(snap.elements), "package": snap.package}
+        elif act in {"inspect", "ocr", "see"}:
+            ires = inspect_screen(
+                adb,
+                force_ocr=bool(step.get("ocr", act == "ocr")),
+                interactive_only=bool(step.get("interactive", False)),
+                max_elements=int(step.get("max", 200)),
+            )
+            res = {
+                "action": "inspect",
+                "mode": ires["mode"],
+                "count": len(ires["snapshot"].elements) if ires.get("snapshot") else 0,
+                "fallback": ires.get("fallback"),
+            }
         elif act in {"dismiss", "popup", "unblock"}:
             res = dismiss_popups(
                 adb,

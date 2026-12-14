@@ -1,12 +1,12 @@
 <div align="center">
 
-[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-green.svg)](https://github.com/hxxrith/agb)
+[![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-green.svg)](https://github.com/hxxrith/agb)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 [![Maintained: Yes](https://img.shields.io/badge/Maintained-yes-green.svg)](https://github.com/hxxrith/agb/graphs/commit-activity)
-[![Tests: 24 Passing](https://img.shields.io/badge/Tests-24%20passing-success.svg)](tests/test_agb.py)
+[![Tests: 27 Passing](https://img.shields.io/badge/Tests-27%20passing-success.svg)](tests/test_agb.py)
 
-<h1 align="center">agb — Agent Bridge v0.5.0</h1>
+<h1 align="center">agb — Agent Bridge v0.6.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
@@ -23,6 +23,16 @@ A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and con
 ---
 
 ## Changelogs
+
+### Changelog v0.6.0
+```text
+Added `indra-ocr` (datalab-to/indra) as the default visual inspection backend (`agb inspect` / `agb ocr` / `agb see`):
+  - Native Android screens use the fast semantic UI tree (`mode=ui_tree`)
+  - Opaque WebViews / browsers (or `--ocr`) automatically run `indra-ocr` to produce clickable `@eN` text refs with exact device-pixel bounds (`mode=indra_ocr`)
+  - If `indra-ocr` is unavailable or fails, automatically falls back to a device-pixel gridded screenshot (`mode=screenshot_fallback`)
+Added `ocr` and `all` optional extras in pyproject.toml
+Expanded pytest suite to 27 offline unit tests
+```
 
 ### Changelog v0.5.0
 ```text
@@ -147,6 +157,7 @@ Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after
 | | `agb state` | Compact device state (foreground app, resolution, display/wake, battery, keyboard) |
 | | `agb current` | Current foreground `package/activity` |
 | | `agb snapshot` (`snap`) | Semantic UI tree with `@e1`, `@e2`, ... refs (filters status bar & keyboard by default; flags: `-i`, `-a`, `--max N`, `--tail`, `--compressed`) |
+| | `agb inspect` (`ocr`, `see`) | Smart screen inspection: UI tree → **`indra-ocr`** default visual OCR (`@eN` clickable refs) → gridded screenshot fallback (`--ocr` forces OCR, `--min-conf 0.55`) |
 | | `agb find <query>` | Search UI tree by text, `id:<res>`, `desc:<str>`, `role:<r>`, or `class:<c>` (`--cached` skips re-dump) |
 | | `agb screenshot` (`shot`) | Capture PNG (`--annotate` for `@eN` Set-of-Mark boxes, `--grid` for device-pixel tap grid, `--max-width N`, `-o path`) |
 | | `agb notifications` (`notifs`) | List active notifications (`--limit N`) |

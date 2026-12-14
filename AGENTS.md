@@ -12,6 +12,7 @@ agb/
   fast.py        # Persistent on-device uiautomator2 JSON-RPC daemon over `adb forward`
   ui.py          # Semantic UI hierarchy parser, @eN ref cache, target resolution
   popup.py       # Safe promo banner, modal, dialog, and permission prompt dismissal
+  ocr.py         # indra-ocr default visual inspection + gridded-screenshot fallback
   wifi.py        # Wireless ADB debugging (USB-to-Wi-Fi tcpip, Android 11+ pair, connect/disconnect)
   annotate.py    # Screenshot capture + Pillow Set-of-Mark (@eN) bounding-box overlay
   actions.py     # High-level actions (tap, swipe, scroll, type, open, close, wait, run)

@@ -13,6 +13,7 @@ from agb.actions import _escape_android_input_text, swipe
 from agb.adb import parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
+from agb.popup import detect_popup, dismiss_popups
 from agb.ui import (
     find_elements,
     load_snapshot,
@@ -170,3 +171,68 @@ def test_cli_version(capsys):
         main(["--version"])
     assert exc.value.code == 0
     assert "agb 0.2.0" in capsys.readouterr().out
+
+
+def test_popup_detect_shopee_banner():
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="" resource-id="com.shopee.my:id/cart_btn" class="android.widget.ImageView" package="com.shopee.my" content-desc="" clickable="true" bounds="[536,70][628,150]" />
+  <node text="" resource-id="com.shopee.my:id/popup_banner_image" class="android.widget.ImageView" package="com.shopee.my" content-desc="" clickable="true" bounds="[80,374][640,1070]" />
+  <node text="" resource-id="" class="android.view.View" package="com.shopee.my" content-desc="" clickable="true" bounds="[592,358][656,422]" />
+</hierarchy>"""
+    snap = parse_ui_xml(xml, serial="DEV1")
+    cand = detect_popup(snap)
+    assert cand is not None
+    assert cand.kind == "popup_banner"
+    assert cand.element.center == (624, 390)
+
+
+def test_popup_no_false_positive_on_home_without_banner():
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="" resource-id="com.shopee.my:id/cart_btn" class="android.widget.ImageView" package="com.shopee.my" content-desc="" clickable="true" bounds="[536,70][628,150]" />
+  <node text="" resource-id="" class="android.view.ViewGroup" package="com.shopee.my" content-desc="home_square_icon_wellness_club" clickable="true" bounds="[641,294][704,468]" />
+  <node text="Wellness Club" resource-id="com.shopee.my:id/title" class="android.widget.TextView" package="com.shopee.my" content-desc="" clickable="false" bounds="[649,406][704,452]" />
+</hierarchy>"""
+    snap = parse_ui_xml(xml, serial="DEV1")
+    assert detect_popup(snap) is None
+
+
+def test_popup_detect_modal_ok_and_permission_guard():
+    modal_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="Sorry, this product is too popular and currently out of stock" resource-id="" class="android.widget.TextView" package="com.shopee.my" content-desc="" clickable="false" bounds="[95,693][625,756]" />
+  <node text="OK" resource-id="" class="android.widget.TextView" package="com.shopee.my" content-desc="" clickable="true" bounds="[338,825][383,865]" />
+</hierarchy>"""
+    cand = detect_popup(parse_ui_xml(modal_xml, serial="DEV1"))
+    assert cand is not None
+    assert cand.kind == "dialog_button"
+    assert cand.element.text == "OK"
+
+    perm_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="Allow Shopee to access your location?" resource-id="com.android.permissioncontroller:id/permission_message" class="android.widget.TextView" package="com.android.permissioncontroller" content-desc="" clickable="false" bounds="[40,500][680,600]" />
+  <node text="While using the app" resource-id="com.android.permissioncontroller:id/permission_allow_foreground_only_button" class="android.widget.Button" package="com.android.permissioncontroller" content-desc="" clickable="true" bounds="[40,700][680,780]" />
+</hierarchy>"""
+    perm_snap = parse_ui_xml(perm_xml, serial="DEV1")
+    assert detect_popup(perm_snap, allow_permissions=False) is None
+    cand_allow = detect_popup(perm_snap, allow_permissions=True)
+    assert cand_allow is not None
+    assert cand_allow.kind == "permission"
+
+
+def test_dismiss_popups_dry_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="Skip Ad" resource-id="com.demo:id/btn_skip" class="android.widget.Button" package="com.demo" content-desc="" clickable="true" bounds="[500,50][680,110]" />
+</hierarchy>"""
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.dump_hierarchy.return_value = xml
+    monkeypatch.setattr("agb.popup.ensure_fast_client", lambda adb: fake_fc)
+
+    res = dismiss_popups(fake_adb, dry_run=True)
+    assert res["count"] == 1
+    assert res["dismissed"][0]["tapped"] is False
+    assert not fake_fc.click.called

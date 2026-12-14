@@ -40,12 +40,13 @@ Every command supports `--json` (before or after the subcommand) and `-s <serial
 - `agb key <name|code>` — semantic key (`back`, `home`, `recents`, `enter`, `del`, `tab`, `power`, `volup`, `voldown`, `wake`, `sleep`, ...) or keycode
 - Shortcuts: `agb back`, `agb home`, `agb recents`, `agb wake`, `agb sleep`
 
-### Apps, Wait & Macros
+### Apps, Popups, Wait & Macros
 - `agb apps [-3] [-f <filter>]` — list installed packages
-- `agb open <pkg|fuzzy|pkg/activity|url>` — launch app or URL
+- `agb open <pkg|fuzzy|pkg/activity|url> [--dismiss] [--allow-permissions]` — launch app or URL (optionally auto-dismiss startup popups)
 - `agb close <pkg>` — force-stop app
+- `agb dismiss [--max 3] [--allow-permissions] [--dry-run]` (`popup`, `unblock`) — safely detect & dismiss promo banners, modals, dialogs, and (opt-in) OS permission prompts
 - `agb wait <query> [--timeout 10] [--gone]` — poll UI tree until element appears/disappears
-- `agb run <steps.json>` — run deterministic JSON action sequence
+- `agb run <steps.json>` — run deterministic JSON action sequence (supports `"action": "dismiss"`)
 
 ### Persistent On-Device RPC Daemon (Always On by Default)
 `agb` runs exclusively on its fast on-device `uiautomator2` JSON-RPC backend over `adb forward` (auto-started on the first UI/input command; zero APK install prompts).

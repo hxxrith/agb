@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from typing import Any, Sequence
 
 from . import __version__
@@ -27,6 +28,7 @@ from .actions import (
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
+from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
 
 
@@ -150,9 +152,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_open = sub.add_parser("open", help="Open app by package/fuzzy name, pkg/activity, or URL")
     p_open.add_argument("target", help="Package name, fuzzy app name, pkg/activity, or URL")
+    p_open.add_argument("--dismiss", action="store_true", help="Wait briefly and auto-dismiss startup popups")
+    p_open.add_argument("--allow-permissions", action="store_true", help="Allow OS permission prompts when --dismiss is set")
 
     p_close = sub.add_parser("close", help="Force-stop an app package")
     p_close.add_argument("package", help="Package name to force-stop")
+
+    p_dismiss = sub.add_parser(
+        "dismiss",
+        aliases=["popup", "unblock"],
+        help="Detect and dismiss popups, promo banners, modals, or dialogs",
+    )
+    p_dismiss.add_argument("--max", type=int, default=3, help="Max stacked popups to dismiss (default 3)")
+    p_dismiss.add_argument("--allow-permissions", action="store_true", help="Also accept Android runtime permission prompts")
+    p_dismiss.add_argument("--dry-run", action="store_true", help="Detect popups without tapping")
 
     # Sync & macros
     p_wait = sub.add_parser("wait", help="Wait until UI element appears (or disappears with --gone)")
@@ -388,12 +401,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "open":
             res = open_target(adb, args.target)
             target_label = res.get("package") or res.get("target")
-            _emit({"ok": True, **res}, as_json=as_json, text=f"opened {target_label}")
+            msg = f"opened {target_label}"
+            if args.dismiss:
+                time.sleep(2.5)
+                d_res = dismiss_popups(adb, allow_permissions=args.allow_permissions)
+                res["dismiss"] = d_res
+                if d_res["count"]:
+                    msg += f" (dismissed {d_res['count']} popup(s))"
+            _emit({"ok": True, **res}, as_json=as_json, text=msg)
             return 0
 
         if cmd == "close":
             res = close_app(adb, args.package)
             _emit({"ok": True, **res}, as_json=as_json, text=f"closed {res['package']}")
+            return 0
+
+        if cmd in {"dismiss", "popup", "unblock"}:
+            res = dismiss_popups(
+                adb,
+                max_attempts=args.max,
+                allow_permissions=args.allow_permissions,
+                dry_run=args.dry_run,
+            )
+            if res["count"] == 0:
+                text = "no popups detected"
+            else:
+                verb = "detected" if args.dry_run else "dismissed"
+                parts = [f"{d['ref']} ({d['reason']})" for d in res["dismissed"]]
+                text = f"{verb} {res['count']} popup(s): " + ", ".join(parts)
+            _emit({"ok": True, **res}, as_json=as_json, text=text)
             return 0
 
         if cmd == "wait":

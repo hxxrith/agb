@@ -11,6 +11,7 @@ from typing import Any
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import ensure_fast_client
+from .popup import dismiss_popups
 from .ui import (
     UiElement,
     UiSnapshot,
@@ -537,6 +538,13 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
         elif act in {"snapshot", "snap"}:
             snap = capture_snapshot(adb, interactive_only=bool(step.get("interactive", False)))
             res = {"action": "snapshot", "count": len(snap.elements), "package": snap.package}
+        elif act in {"dismiss", "popup", "unblock"}:
+            res = dismiss_popups(
+                adb,
+                max_attempts=int(step.get("max", 3)),
+                allow_permissions=bool(step.get("allow_permissions", False)),
+                dry_run=bool(step.get("dry_run", False)),
+            )
         elif act in {"screenshot", "shot"}:
             snap = capture_snapshot(adb) if step.get("annotate") else None
             res = save_screenshot(

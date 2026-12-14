@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/hxxrith/agb/actions/workflows/ci.yml/badge.svg)](https://github.com/hxxrith/agb/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-green.svg)](https://github.com/hxxrith/agb/releases)
+[![Version: 0.8.0](https://img.shields.io/badge/Version-0.8.0-green.svg)](https://github.com/hxxrith/agb/releases)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 
-<h1 align="center">agb — Agent Bridge v0.7.0</h1>
+<h1 align="center">agb — Agent Bridge v0.8.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
@@ -23,6 +23,15 @@ A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and con
 ---
 
 ## Changelogs
+
+### Changelog v0.8.0
+```text
+Added built-in zero-dependency stdio MCP server (`agb mcp`, `agb/mcp_server.py`):
+  - Exposes 12 compact typed MCP tools (agb_state, agb_inspect, agb_find, agb_tap, agb_type, agb_scroll, agb_key, agb_app, agb_dismiss, agb_wait, agb_screenshot, agb_device)
+  - Stays warm in memory for zero per-call Python startup overhead and zero shell-quoting issues
+  - Returns native MCP base64 PNG image blocks for screenshots and OCR fallback
+Expanded pytest suite to 31 offline unit tests
+```
 
 ### Changelog v0.7.0
 ```text
@@ -189,7 +198,8 @@ Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after
 | | `agb do "<cmd1>" "<cmd2>" ...` | Chain multiple `agb` commands in a single process (zero Python startup tax) |
 | | `agb pause <sec>` (`delay`) | Wait N seconds (for use inside `agb do`; distinct from `agb sleep` lock key) |
 | | `agb run <steps.json\|->` | Execute a JSON array of steps from file or stdin (`-`) |
-| **Daemon** | `agb daemon start\|stop\|restart\|status` | Manage persistent on-device `uiautomator2` JSON-RPC daemon (auto-started on demand) |
+| **Daemon** | `agb daemon start\|stop\|restart\|status` | Manage persistent on-device `uiautomator2` JSON-RPC daemon and local `indra-ocr` worker |
+| **MCP** | `agb mcp` | Run built-in zero-dependency stdio MCP server (12 typed tools for AI clients) |
 | **Wireless** | `agb wifi enable [--port 5555]` | Switch USB device to Wi-Fi ADB (`tcpip`) and connect automatically |
 | | `agb wifi pair <ip:port> <code>` | Pair with Android 11+ Wireless Debugging |
 | | `agb wifi connect [ip[:port]]` | Connect wirelessly (or reconnect to last saved IP if omitted) |
@@ -228,8 +238,25 @@ $ agb run flow.json
 
 ## AI Agent Integration
 
+### MCP Server (`agb mcp`)
+Connect **`agb`** natively to **Claude Code, Claude Desktop, OpenCode, Antigravity, Cursor, or Codex** with zero extra dependencies:
+
+```json
+{
+  "mcpServers": {
+    "agb": {
+      "command": "agb",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposes 12 compact typed tools (`agb_state`, `agb_inspect`, `agb_find`, `agb_tap`, `agb_type`, `agb_scroll`, `agb_key`, `agb_app`, `agb_dismiss`, `agb_wait`, `agb_screenshot`, `agb_device`) with inline PNG image blocks when screenshots are requested or triggered as OCR fallback.
+
+### CLI & Repo Guide
 - **[AGENTS.md](AGENTS.md)**: Architecture rules, conventions, and verification workflow for coding agents maintaining this repo.
-- **Structured Output**: Append `--json` to any command for deterministic machine parsing.
+- **Structured Output**: Append `--json` to any CLI command for deterministic machine parsing.
 - **Popup Safety**: `agb dismiss` only taps close buttons attached to verified popup containers or explicit modal buttons, and keeps Android runtime permission prompts opt-in (`--allow-permissions`).
 
 ---

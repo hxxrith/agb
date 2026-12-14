@@ -17,6 +17,7 @@ agb/
   wifi.py        # Wireless ADB debugging (USB-to-Wi-Fi tcpip, Android 11+ pair, connect/disconnect)
   annotate.py    # Screenshot capture + Pillow Set-of-Mark (@eN) bounding-box overlay
   actions.py     # High-level actions (tap, swipe, scroll, type, open, close, wait, run)
+  mcp_server.py  # Zero-dependency stdio MCP (JSON-RPC 2.0) server exposing 12 typed tools
   cli.py         # Argument parser, --json output, command dispatch
 tests/
   test_agb.py    # Unit tests (pytest, mocked FastClient/AdbClient — no phone required)

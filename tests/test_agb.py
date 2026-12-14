@@ -13,6 +13,7 @@ from agb.actions import _escape_android_input_text, hide_keyboard, run_script, s
 from agb.adb import AdbError, parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
+from agb.mcp_server import TOOLS, handle_message, serve_stdio
 from agb.ocr import inspect_screen, parse_indra_json
 from agb.popup import detect_popup, dismiss_popups
 from agb.ui import (
@@ -179,7 +180,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.7.0" in capsys.readouterr().out
+    assert "agb 0.8.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -472,3 +473,76 @@ def test_parse_indra_json_rescaling():
     assert len(snap.elements) == 1
     assert snap.elements[0].bounds == (100, 200, 400, 280)
     assert snap.elements[0].center == (250, 240)
+
+
+def test_mcp_initialize_and_tools_list():
+    init_resp = handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
+    )
+    assert init_resp["result"]["serverInfo"]["name"] == "agb"
+    assert init_resp["result"]["serverInfo"]["version"] == "0.8.0"
+
+    # Notification returns None
+    assert handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+
+    list_resp = handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    names = [t["name"] for t in list_resp["result"]["tools"]]
+    assert len(names) == len(TOOLS) == 12
+    assert {"agb_state", "agb_inspect", "agb_tap", "agb_type", "agb_dismiss", "agb_screenshot"} <= set(names)
+
+
+def test_mcp_tool_call_tap_and_screenshot_image(tmp_path, monkeypatch):
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (720, 1544), color=(10, 10, 10)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.screenshot_bytes.return_value = png_bytes
+    monkeypatch.setattr("agb.mcp_server.AdbClient", lambda serial=None: MagicMock(resolve_serial=lambda: "DEV1"))
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+    monkeypatch.setattr("agb.annotate.ensure_fast_client", lambda adb: fake_fc)
+
+    tap_resp = handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "agb_tap", "arguments": {"target": "360,800"}},
+        }
+    )
+    assert tap_resp["result"]["isError"] is False
+    fake_fc.click.assert_called_once_with(360, 800)
+
+    shot_path = tmp_path / "mcp_shot.png"
+    shot_resp = handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "agb_screenshot", "arguments": {"out": str(shot_path), "max_width": 360}},
+        }
+    )
+    assert shot_resp["result"]["isError"] is False
+    types = [c["type"] for c in shot_resp["result"]["content"]]
+    assert types == ["text", "image"]
+    assert shot_resp["result"]["content"][1]["mimeType"] == "image/png"
+
+
+def test_mcp_serve_stdio_roundtrip():
+    reqs = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "unknown/method"}),
+        ]
+    ) + "\n"
+    out = io.StringIO()
+    assert serve_stdio(io.StringIO(reqs), out) == 0
+    lines = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+    assert len(lines) == 3
+    assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "agb"
+    assert lines[1]["id"] == 2 and lines[1]["result"] == {}
+    assert lines[2]["id"] == 3 and lines[2]["error"]["code"] == -32601

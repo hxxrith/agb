@@ -2,6 +2,10 @@
 
 All notable changes to `agb` (Agent Bridge) are documented in this file.
 
+## [0.8.0] - 2026-12-15
+### Added
+- Built-in zero-dependency stdio MCP (Model Context Protocol) server (`agb mcp`, `agb/mcp_server.py`) exposing 12 compact typed tools (`agb_state`, `agb_inspect`, `agb_find`, `agb_tap`, `agb_type`, `agb_scroll`, `agb_key`, `agb_app`, `agb_dismiss`, `agb_wait`, `agb_screenshot`, `agb_device`) with native base64 PNG image responses.
+
 ## [0.7.0] - 2026-12-15
 ### Added
 - Persistent local warm `indra-ocr` HTTP worker (`agb/ocr_server.py` on `127.0.0.1:19499`) with `HF_HUB_OFFLINE=1` cache reuse, `orient`/`order` bypass, 540px downscaling, and native device-pixel bounding-box rescaling (~4.5–6.8× faster `agb inspect`).

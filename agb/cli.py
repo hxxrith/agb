@@ -31,6 +31,7 @@ from .actions import (
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
+from .mcp_server import serve_stdio
 from .ocr import inspect_screen, ping_ocr_server, stop_ocr_server
 from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
@@ -213,6 +214,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pause = sub.add_parser("pause", aliases=["delay"], help="Sleep N seconds (useful inside `agb do`; distinct from `agb sleep` lock key)")
     p_pause.add_argument("seconds", type=float, help="Seconds to pause (e.g. 1.5)")
+
+    sub.add_parser("mcp", help="Run built-in stdio MCP (Model Context Protocol) server for AI clients")
 
     # Persistent RPC daemon (auto-started on demand)
     p_daemon = sub.add_parser("daemon", help="Manage persistent on-device RPC daemon")
@@ -679,6 +682,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             time.sleep(secs)
             _emit({"ok": True, "action": "pause", "seconds": secs}, as_json=as_json, text=f"paused {secs:g}s")
             return 0
+
+        if cmd == "mcp":
+            return serve_stdio()
 
         if cmd == "shell":
             cmd_str = " ".join(args.cmd).strip()

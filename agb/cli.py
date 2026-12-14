@@ -103,9 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("query", help="Search query")
     p_find.add_argument("--cached", action="store_true", help="Search last cached snapshot without re-dumping")
 
-    p_shot = sub.add_parser("screenshot", aliases=["shot"], help="Capture PNG screenshot (optional @eN boxes)")
+    p_shot = sub.add_parser("screenshot", aliases=["shot"], help="Capture PNG screenshot (optional @eN boxes or coordinate grid)")
     p_shot.add_argument("-o", "--out", help="Output PNG path (default: temp file)")
     p_shot.add_argument("--annotate", action="store_true", help="Overlay @eN Set-of-Mark bounding boxes")
+    p_shot.add_argument("--grid", action="store_true", help="Overlay real device-pixel coordinate grid (for WebViews/vision)")
+    p_shot.add_argument("--grid-step", type=int, default=120, help="Grid spacing in device pixels (default 120)")
     p_shot.add_argument("--all", action="store_true", help="Annotate non-interactive elements too")
     p_shot.add_argument("--max-width", type=int, default=0, help="Resize width (e.g. 720 or 1080) for vision models")
 
@@ -194,7 +196,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("script", help="Path to JSON step list, or '-' to read JSON from stdin")
 
     p_do = sub.add_parser("do", help="Chain multiple agb subcommands in a single process (zero startup tax)")
-    p_do.add_argument("steps", nargs="+", help='Quoted subcommands, e.g. "tap e5" "type hi -t id:entry" "tap id:send"')
+    p_do.add_argument("steps", nargs="+", help='Quoted subcommands, e.g. "tap e5" "pause 1.5" "type hi -t id:entry"')
+
+    p_pause = sub.add_parser("pause", aliases=["delay"], help="Sleep N seconds (useful inside `agb do`; distinct from `agb sleep` lock key)")
+    p_pause.add_argument("seconds", type=float, help="Seconds to pause (e.g. 1.5)")
 
     # Persistent RPC daemon (auto-started on demand)
     p_daemon = sub.add_parser("daemon", help="Manage persistent on-device RPC daemon")
@@ -316,7 +321,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compressed=args.compressed,
                 save=True,
             )
-            header = f"# snapshot serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+            header = (
+                f"# snapshot serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+                + (" webview_opaque=true (hint: use `agb screenshot --grid`)" if snap.webview_opaque else "")
+            )
             lines = [header, *(e.format_line() for e in snap.elements)]
             _emit({"ok": True, **snap.to_dict()}, as_json=as_json, text="\n".join(lines))
             return 0
@@ -347,12 +355,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 annotate_snapshot=snap,
                 interactive_only=not args.all,
                 max_width=args.max_width,
+                grid=args.grid,
+                grid_step=args.grid_step,
             )
             if snap is not None:
                 info["snapshot_elements"] = len(snap.elements)
             text = (
                 f"saved={info['path']} size={info['width']}x{info['height']}"
                 + (f" annotated={info['annotated_elements']}" if info["annotated"] else "")
+                + (" grid=on" if info["grid"] else "")
             )
             _emit({"ok": True, **info}, as_json=as_json, text=text)
             return 0
@@ -613,6 +624,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
                 return 0
+
+        if cmd in {"pause", "delay"}:
+            secs = max(0.0, float(args.seconds))
+            time.sleep(secs)
+            _emit({"ok": True, "action": "pause", "seconds": secs}, as_json=as_json, text=f"paused {secs:g}s")
+            return 0
 
         if cmd == "shell":
             cmd_str = " ".join(args.cmd).strip()

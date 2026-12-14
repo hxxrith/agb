@@ -178,7 +178,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.4.0" in capsys.readouterr().out
+    assert "agb 0.5.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -355,3 +355,43 @@ def test_wifi_connect_pair_disconnect(tmp_path, monkeypatch):
     fake_adb._run.return_value = MagicMock(returncode=0, stdout="disconnected everything", stderr="")
     res_d = wifi_disconnect(fake_adb, None)
     assert res_d["endpoint"] == "all"
+
+
+def test_webview_opaque_detection():
+    chrome_xml = """<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node text="m.youtube.com" resource-id="com.android.chrome:id/url_bar" class="android.widget.EditText" package="com.android.chrome" content-desc="" clickable="true" bounds="[120,60][520,140]" />
+  <node text="" resource-id="com.android.chrome:id/compositor_view_holder" class="android.webkit.WebView" package="com.android.chrome" content-desc="" clickable="false" bounds="[0,168][720,1544]" />
+</hierarchy>"""
+    snap = parse_ui_xml(chrome_xml, serial="DEV1")
+    assert snap.webview_opaque is True
+
+    native_snap = parse_ui_xml(SAMPLE_XML, serial="DEV1")
+    assert native_snap.webview_opaque is False
+
+
+def test_screenshot_with_coordinate_grid(tmp_path, monkeypatch):
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (720, 1544), color=(20, 20, 20)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.screenshot_bytes.return_value = png_bytes
+    monkeypatch.setattr("agb.annotate.ensure_fast_client", lambda adb: fake_fc)
+
+    out_file = tmp_path / "grid.png"
+    info = save_screenshot(fake_adb, out_path=out_file, grid=True, grid_step=120, max_width=360)
+    assert out_file.is_file()
+    assert info["grid"] is True
+    assert info["device_size"] == [720, 1544]
+    assert info["width"] == 360
+
+
+def test_pause_command_in_do(capsys):
+    rc = main(["do", "pause 0", "delay 0"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "paused 0s" in out

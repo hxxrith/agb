@@ -1,12 +1,12 @@
 <div align="center">
 
-[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-green.svg)](https://github.com/hxxrith/agb)
+[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-green.svg)](https://github.com/hxxrith/agb)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 [![Maintained: Yes](https://img.shields.io/badge/Maintained-yes-green.svg)](https://github.com/hxxrith/agb/graphs/commit-activity)
-[![Tests: 21 Passing](https://img.shields.io/badge/Tests-21%20passing-success.svg)](tests/test_agb.py)
+[![Tests: 24 Passing](https://img.shields.io/badge/Tests-24%20passing-success.svg)](tests/test_agb.py)
 
-<h1 align="center">agb — Agent Bridge v0.4.0</h1>
+<h1 align="center">agb — Agent Bridge v0.5.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
@@ -23,6 +23,15 @@ A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and con
 ---
 
 ## Changelogs
+
+### Changelog v0.5.0
+```text
+Added opaque WebView/browser detection (`webview_opaque=true` hint in `agb snapshot` header & JSON)
+Added `agb screenshot --grid [--grid-step 120]` device-pixel coordinate grid overlay (labels always match real `agb tap x,y` coordinates even when downscaled with `--max-width`)
+Added automatic 1-retry on transient HTTP/socket disconnects in `FastClient._request` for rock-solid wireless ADB
+Added `agb pause <seconds>` (alias `delay`) for clean waits inside `agb do` without conflicting with `agb sleep` (lock key)
+Expanded pytest suite to 24 offline unit tests
+```
 
 ### Changelog v0.4.0
 ```text
@@ -139,7 +148,7 @@ Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after
 | | `agb current` | Current foreground `package/activity` |
 | | `agb snapshot` (`snap`) | Semantic UI tree with `@e1`, `@e2`, ... refs (filters status bar & keyboard by default; flags: `-i`, `-a`, `--max N`, `--tail`, `--compressed`) |
 | | `agb find <query>` | Search UI tree by text, `id:<res>`, `desc:<str>`, `role:<r>`, or `class:<c>` (`--cached` skips re-dump) |
-| | `agb screenshot` (`shot`) | Capture PNG (`--annotate` for `@eN` Set-of-Mark boxes, `--max-width N`, `-o path`) |
+| | `agb screenshot` (`shot`) | Capture PNG (`--annotate` for `@eN` Set-of-Mark boxes, `--grid` for device-pixel tap grid, `--max-width N`, `-o path`) |
 | | `agb notifications` (`notifs`) | List active notifications (`--limit N`) |
 | | `agb clipboard [text]` (`clip`) | Read or write device clipboard |
 | **Interact** | `agb tap <target>` | Tap `@eN` / `eN`, `"Text"`, `id:<res>`, or `x,y` (`--fresh`, `--index N`) |
@@ -157,6 +166,7 @@ Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after
 | | `agb dismiss` (`popup`, `unblock`) | Safely detect & clear promo banners, modals, dialogs (`--max 3`, `--dry-run`, `--allow-permissions`) |
 | **Sync & Chaining** | `agb wait <query>` | Poll UI tree until element appears (or disappears with `--gone`, `--timeout`, `--interval`) |
 | | `agb do "<cmd1>" "<cmd2>" ...` | Chain multiple `agb` commands in a single process (zero Python startup tax) |
+| | `agb pause <sec>` (`delay`) | Wait N seconds (for use inside `agb do`; distinct from `agb sleep` lock key) |
 | | `agb run <steps.json\|->` | Execute a JSON array of steps from file or stdin (`-`) |
 | **Daemon** | `agb daemon start\|stop\|restart\|status` | Manage persistent on-device `uiautomator2` JSON-RPC daemon (auto-started on demand) |
 | **Wireless** | `agb wifi enable [--port 5555]` | Switch USB device to Wi-Fi ADB (`tcpip`) and connect automatically |

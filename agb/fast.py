@@ -72,26 +72,35 @@ class FastClient:
     def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0
     ) -> bytes:
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         headers = {
             "User-Agent": "agb-fast",
             "Accept-Encoding": "",
             "Content-Type": "application/json",
         }
-        try:
-            payload = json.dumps(body).encode("utf-8") if body is not None else None
-            conn.request(method, path, body=payload, headers=headers)
-            resp = conn.getresponse()
-            data = resp.read()
-            if resp.status != 200:
-                raise AdbError(f"Fast daemon HTTP {resp.status}: {data.decode('utf-8', 'replace')[:200]}")
-            return data
-        except AdbError:
-            raise
-        except Exception as exc:
-            raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {exc}") from exc
-        finally:
-            conn.close()
+        payload = json.dumps(body).encode("utf-8") if body is not None else None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            try:
+                conn.request(method, path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                if resp.status != 200:
+                    raise AdbError(f"Fast daemon HTTP {resp.status}: {data.decode('utf-8', 'replace')[:200]}")
+                return data
+            except AdbError:
+                raise
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.12)
+                    continue
+                raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {exc}") from exc
+            except Exception as exc:
+                raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {exc}") from exc
+            finally:
+                conn.close()
+        raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {last_exc}")
 
     def ping(self, *, timeout: float = 1.0) -> tuple[bool, float]:
         t0 = time.perf_counter()

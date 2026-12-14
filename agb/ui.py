@@ -153,6 +153,7 @@ class UiSnapshot:
     timestamp: float
     package: str
     elements: list[UiElement] = field(default_factory=list)
+    webview_opaque: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +161,7 @@ class UiSnapshot:
             "timestamp": self.timestamp,
             "package": self.package,
             "count": len(self.elements),
+            "webview_opaque": self.webview_opaque,
             "elements": [e.to_dict() for e in self.elements],
         }
 
@@ -170,6 +172,7 @@ class UiSnapshot:
             timestamp=float(data.get("timestamp", 0.0)),
             package=data.get("package", ""),
             elements=[UiElement.from_dict(e) for e in data.get("elements", [])],
+            webview_opaque=bool(data.get("webview_opaque", False)),
         )
 
     def by_ref(self, ref: str) -> UiElement | None:
@@ -375,11 +378,26 @@ def parse_ui_xml(
         elements = elements[-max_elements:]
 
     dominant_pkg = max(pkg_counts.items(), key=lambda kv: kv[1])[0] if pkg_counts else ""
+    # Detect opaque WebView/browser pages where UIAutomator only sees outer chrome (<20 elements)
+    is_browser_pkg = dominant_pkg in {
+        "com.android.chrome",
+        "org.mozilla.firefox",
+        "com.brave.browser",
+        "com.microsoft.emmx",
+    }
+    has_webview_node = any(
+        "webview" in (n.attrib.get("class") or "").lower()
+        or "web_view" in (n.attrib.get("resource-id") or "").lower()
+        for n in all_nodes
+    )
+    webview_opaque = (is_browser_pkg or has_webview_node) and len(elements) <= 20
+
     return UiSnapshot(
         serial=serial,
         timestamp=time.time(),
         package=dominant_pkg,
         elements=elements,
+        webview_opaque=webview_opaque,
     )
 
 

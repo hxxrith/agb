@@ -1,10 +1,10 @@
 <div align="center">
 
-[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-green.svg)](https://github.com/hxxrith/agb)
+[![CI](https://github.com/hxxrith/agb/actions/workflows/ci.yml/badge.svg)](https://github.com/hxxrith/agb/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version: 0.7.0](https://img.shields.io/badge/Version-0.7.0-green.svg)](https://github.com/hxxrith/agb/releases)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
-[![Maintained: Yes](https://img.shields.io/badge/Maintained-yes-green.svg)](https://github.com/hxxrith/agb/graphs/commit-activity)
-[![Tests: 28 Passing](https://img.shields.io/badge/Tests-28%20passing-success.svg)](tests/test_agb.py)
 
 <h1 align="center">agb — Agent Bridge v0.7.0</h1>
 
@@ -246,7 +246,11 @@ $ pytest tests/test_agb.py -v
 
 ## Contributing
 
-Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change, and run `pytest tests/test_agb.py -v` before submitting.
+Contributions are welcome! Please read [CONTRIBUTING.md](.github/CONTRIBUTING.md) and our [Code of Conduct](.github/CODE_OF_CONDUCT.md) before opening a pull request. For security issues, see [SECURITY.md](.github/SECURITY.md). Full release history is tracked in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Released under the [MIT License](LICENSE).
 
 ## Author
 

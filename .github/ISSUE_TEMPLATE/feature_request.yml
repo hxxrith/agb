@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a new command, flag, or agent-control improvement for agb
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or agent task would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI or behavior
+      placeholder: "e.g., agb <subcommand> --flag ..."
+    validations:
+      required: true

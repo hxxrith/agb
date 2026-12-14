@@ -6,7 +6,27 @@ build-backend = "setuptools.build_meta"
 name = "agb"
 version = "0.7.0"
 description = "Agent Bridge (agb) — made for AI agents to control Android apps."
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
+authors = [
+    { name = "hxxrith" },
+]
+keywords = ["android", "adb", "ai-agent", "automation", "cli", "uiautomator2", "ocr"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Utilities",
+]
 dependencies = [
     "uiautomator2>=3.0.0",
 ]
@@ -16,6 +36,12 @@ vision = ["Pillow>=10.0.0"]
 ocr = ["indra-ocr"]
 all = ["Pillow>=10.0.0", "indra-ocr"]
 dev = ["pytest>=8.0.0", "Pillow>=10.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/hxxrith/agb"
+Repository = "https://github.com/hxxrith/agb"
+Issues = "https://github.com/hxxrith/agb/issues"
+Changelog = "https://github.com/hxxrith/agb/blob/main/CHANGELOG.md"
 
 [project.scripts]
 agb = "agb.cli:main"

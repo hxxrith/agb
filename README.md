@@ -1,63 +1,206 @@
-# agb (Agent Bridge)
+<div align="center">
 
-An `adb`-like shell CLI purpose-built for AI coding agents to inspect and control Android apps on connected devices.
+[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-green.svg)](https://github.com/hxxrith/agb)
+[![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
+[![Maintained: Yes](https://img.shields.io/badge/Maintained-yes-green.svg)](https://github.com/hxxrith/agb/graphs/commit-activity)
+[![Tests: 19 Passing](https://img.shields.io/badge/Tests-19%20passing-success.svg)](tests/test_agb.py)
 
-## Quick Start
+<h1 align="center">agb — Agent Bridge v0.3.0</h1>
 
-```bash
-agb devices
-agb state
-agb snapshot --interactive
-agb tap @e3
-agb type "hello world" --target @e5 --enter
-agb screenshot --annotate --max-width 720
+<h4 align="center"><b>
+A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
+</b></h4>
+
+</div>
+
+---
+
+**`agb` (Agent Bridge)** turns Android UI automation into compact, token-efficient shell commands. Instead of slow `adb shell uiautomator dump` round-trips, `agb` auto-starts a persistent on-device `uiautomator2` JSON-RPC daemon over `adb forward` — giving AI agents **~115–255 ms UI snapshots**, **~165 ms taps**, semantic **`@e1`/`@e2` element refs**, **Set-of-Mark annotated screenshots**, **safe popup dismissal**, and **single-process command chaining** with zero APK install prompts.
+
+> **Note:** Intended for authorized device automation, app testing, and personal agentic workflows on your own Android devices or emulators.
+
+---
+
+## Changelogs
+
+### Changelog v0.3.0
+```text
+Added default read-only filtering of status bar (com.android.systemui) and soft keyboard (IME) noise in `agb snapshot` (--all to include)
+Added `agb snapshot --tail` to keep the last N elements while preserving real @eN refs (ideal for chats & logs)
+Added `agb type --hide-keyboard` and standalone `agb hide-keyboard` (checks mInputShown before dismissing)
+Added `agb scroll-until <query>` single-process fast scroll loop
+Added `agb do "<cmd1>" "<cmd2>" ...` single-process chaining and `agb run -` stdin JSON support
+Added AGENTS.md guide for coding agents managing the repo
+Expanded pytest suite to 19 offline unit tests
 ```
 
-Every command supports `--json` (before or after the subcommand) and `-s <serial>` (or `AGB_SERIAL`).
+### Changelog v0.2.0
+```text
+Made persistent on-device uiautomator2 JSON-RPC daemon the default and sole UI/input engine (auto-started on demand)
+Removed slow ADB uiautomator/input/screencap fallbacks and --no-fast toggle
+Added safe popup, modal, promo banner, and opt-in permission handling (`agb dismiss`, `agb open --dismiss`)
+Added `uiautomator2>=3.0.0` as core dependency (no binary u2.apk committed to Git)
+Added .gitignore for clean packaging
+```
 
-## Core Commands
+### Changelog v0.1.0
+```text
+Initial release of agb (Agent Bridge)
+Semantic UI tree snapshots with per-device @eN ref cache
+Set-of-Mark annotated screenshots (--annotate, --max-width)
+High-level actions: tap, longpress, type, swipe, scroll, key, open, close, wait, notifications, clipboard, run
+Universal --json output, multi-device -s/--serial support, and raw `agb adb` / `agb shell` passthrough
+```
 
-### Observation
-- `agb devices` — list connected Android devices
-- `agb state` — compact device state (foreground app, resolution, screen/wake, battery, keyboard)
-- `agb current` — current foreground `package/activity`
-- `agb snapshot` (`snap`) — semantic UI tree with `@e1`, `@e2`, ... element refs (cached per device in `~/.agb/cache/`, filters out status bar & soft keyboard by default)
-  - `-i / --interactive`, `-a / --all` (includes status bar, keyboard & layout containers), `--max N`, `--tail` (keep last N elements for chats/logs), `--compressed`
-- `agb find <query>` — find elements by text, `id:<res_id>`, `desc:<content_desc>`, `role:<role>`, or `class:<class>`
-- `agb screenshot` (`shot`) — capture PNG screenshot
-  - `--annotate` draws Set-of-Mark `@eN` bounding boxes (requires Pillow)
-  - `--max-width 720` downscales for token efficiency
-  - `-o <path>` sets output file
-- `agb notifications` (`notifs`) — list active notifications
-- `agb clipboard [text]` (`clip`) — read or write clipboard (`cmd clipboard`)
+---
 
-### Interaction
-- `agb tap <target>` — tap `@eN`, `"Text"`, `id:<res_id>`, or `x,y`
-- `agb longpress <target> [--ms 800]` — long-press target
-- `agb type <text> [-t <target>] [--clear] [--enter] [--hide-keyboard]` — safely type text (handles spaces and shell metacharacters, optionally dismisses soft keyboard)
-- `agb hide-keyboard` — dismiss soft keyboard only if currently visible
-- `agb swipe <up|down|left|right|x1,y1,x2,y2> [--ms 300] [--distance 0.6]` — raw finger swipe
-- `agb scroll <down|up|left|right>` — viewport scroll (`scroll down` drags finger up)
-- `agb scroll-until <query> [--dir down] [--max 10]` — fast single-process scroll loop until element appears
-- `agb key <name|code>` — semantic key (`back`, `home`, `recents`, `enter`, `del`, `tab`, `power`, `volup`, `voldown`, `wake`, `sleep`, ...) or keycode
-- Shortcuts: `agb back`, `agb home`, `agb recents`, `agb wake`, `agb sleep`
+## Prerequisites
 
-### Apps, Popups, Wait & Macros
-- `agb apps [-3] [-f <filter>]` — list installed packages
-- `agb open <pkg|fuzzy|pkg/activity|url> [--dismiss] [--allow-permissions]` — launch app or URL (optionally auto-dismiss startup popups)
-- `agb close <pkg>` — force-stop app
-- `agb dismiss [--max 3] [--allow-permissions] [--dry-run]` (`popup`, `unblock`) — safely detect & dismiss promo banners, modals, dialogs, and (opt-in) OS permission prompts
-- `agb wait <query> [--timeout 10] [--gone]` — poll UI tree until element appears/disappears
-- `agb run <steps.json|->` — run deterministic JSON action sequence from file or stdin (`-`)
-- `agb do "<cmd1>" "<cmd2>" ...` — chain multiple `agb` subcommands in a single process (zero Python startup tax between steps)
+1. **Python 3.10+** and **`adb`** available on `PATH` (or set `AGB_ADB_PATH`).
+2. **USB Debugging** enabled on your Android device:
 
-### Persistent On-Device RPC Daemon (Always On by Default)
-`agb` runs exclusively on its fast on-device `uiautomator2` JSON-RPC backend over `adb forward` (auto-started on the first UI/input command; zero APK install prompts).
-- `agb daemon start` — pre-start the on-device RPC server
-- `agb daemon status` — check daemon health and ping latency
-- `agb daemon restart` — restart the on-device RPC server
-- `agb daemon stop` — stop the on-device server and remove port forwarding
+```text
+1. Open Settings on your Android device
+2. Go to About phone / About device
+3. Tap Build Number 7 times to unlock Developer options
+4. Go to System -> Developer options
+5. Enable USB Debugging (and USB Debugging (Security settings) if prompted)
+6. Connect via USB (or Wireless ADB) and tap Allow on the authorization prompt
+```
 
-### Escape Hatch
-- `agb shell <cmd...>` — run raw `adb shell` command
-- `agb adb <args...>` — raw passthrough to underlying `adb`
+Verify your device is visible:
+```console
+$ adb devices -l
+```
+
+---
+
+## Installation
+
+Pull the latest release and install in an isolated virtual environment (recommended):
+
+```console
+$ git clone https://github.com/hxxrith/agb.git
+$ cd agb
+$ uv venv .venv
+$ uv pip install --python .venv/Scripts/python.exe -e ".[vision]"
+```
+
+Or with standard `pip`:
+
+```console
+$ git clone https://github.com/hxxrith/agb.git
+$ cd agb
+$ pip install -e ".[vision]"
+```
+
+> **Optional `[vision]` extra:** Installs `Pillow` for `agb screenshot --annotate` (Set-of-Mark `@eN` bounding boxes) and `--max-width` downscaling.
+
+---
+
+## Usage
+
+### Quick Start (Observe → Act → Verify)
+
+```console
+$ agb devices
+$ agb state
+$ agb open shopee --dismiss
+$ agb snapshot --interactive
+$ agb tap e5
+$ agb type "hello world" -t e3 --enter --hide-keyboard
+$ agb screenshot --annotate --max-width 720
+```
+
+> **Windows PowerShell tip:** PowerShell treats `@e5` as splatting. Pass `e5` (without `@`) or quote it as `'@e5'`.
+
+---
+
+### Command Reference
+
+Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after any subcommand (except after `adb` / `shell` passthrough).
+
+| Category | Command | Description |
+|---|---|---|
+| **Observe** | `agb devices` | List connected Android devices |
+| | `agb state` | Compact device state (foreground app, resolution, display/wake, battery, keyboard) |
+| | `agb current` | Current foreground `package/activity` |
+| | `agb snapshot` (`snap`) | Semantic UI tree with `@e1`, `@e2`, ... refs (filters status bar & keyboard by default; flags: `-i`, `-a`, `--max N`, `--tail`, `--compressed`) |
+| | `agb find <query>` | Search UI tree by text, `id:<res>`, `desc:<str>`, `role:<r>`, or `class:<c>` (`--cached` skips re-dump) |
+| | `agb screenshot` (`shot`) | Capture PNG (`--annotate` for `@eN` Set-of-Mark boxes, `--max-width N`, `-o path`) |
+| | `agb notifications` (`notifs`) | List active notifications (`--limit N`) |
+| | `agb clipboard [text]` (`clip`) | Read or write device clipboard |
+| **Interact** | `agb tap <target>` | Tap `@eN` / `eN`, `"Text"`, `id:<res>`, or `x,y` (`--fresh`, `--index N`) |
+| | `agb longpress <target>` | Long-press target (`--ms 800`) |
+| | `agb type <text>` | Type text safely (`-t <target>`, `--clear`, `--enter`, `--hide-keyboard`, `--fresh`) |
+| | `agb hide-keyboard` | Dismiss soft keyboard only if currently visible |
+| | `agb swipe <spec>` | Raw finger swipe (`up\|down\|left\|right` or `x1,y1,x2,y2`, `--ms`, `--distance`) |
+| | `agb scroll <dir>` | Viewport scroll (`down\|up\|left\|right`; `scroll down` drags finger up) |
+| | `agb scroll-until <query>` | Fast single-process scroll loop until element appears (`--dir`, `--max`, `--distance`, `--ms`, `--delay`) |
+| | `agb key <name\|code>` | Send semantic key (`back`, `home`, `recents`, `enter`, `del`, `tab`, `power`, `volup`, `voldown`, `wake`, `sleep`, ...) or keycode |
+| | `agb back \| home \| recents \| wake \| sleep` | Direct key shortcuts |
+| **Apps & Popups** | `agb apps` | List installed packages (`-3` user-only, `-f <filter>`) |
+| | `agb open <target>` | Launch app by package, fuzzy name, `pkg/activity`, or URL (`--dismiss`, `--allow-permissions`) |
+| | `agb close <pkg>` | Force-stop an app package |
+| | `agb dismiss` (`popup`, `unblock`) | Safely detect & clear promo banners, modals, dialogs (`--max 3`, `--dry-run`, `--allow-permissions`) |
+| **Sync & Chaining** | `agb wait <query>` | Poll UI tree until element appears (or disappears with `--gone`, `--timeout`, `--interval`) |
+| | `agb do "<cmd1>" "<cmd2>" ...` | Chain multiple `agb` commands in a single process (zero Python startup tax) |
+| | `agb run <steps.json\|->` | Execute a JSON array of steps from file or stdin (`-`) |
+| **Daemon** | `agb daemon start\|stop\|restart\|status` | Manage persistent on-device `uiautomator2` JSON-RPC daemon (auto-started on demand) |
+| **Passthrough** | `agb shell <cmd...>` | Run raw `adb shell` command |
+| | `agb adb <args...>` | Raw passthrough to underlying `adb` |
+
+---
+
+### Single-Process Chaining & Macros
+
+Chain multiple commands without paying Python startup on each step:
+
+```console
+$ agb do "open whatsapp" "tap e21" "type hi -t id:entry --hide-keyboard" "tap id:send" "snapshot --tail --max 8"
+```
+
+Or pipe a JSON macro via `agb run -`:
+
+```json
+[
+  {"action": "open", "target": "settings"},
+  {"action": "dismiss"},
+  {"action": "scroll_until", "query": "Battery", "max": 8},
+  {"action": "tap", "target": "Battery"},
+  {"action": "screenshot", "annotate": true, "out": "battery.png"}
+]
+```
+
+```console
+$ agb run flow.json
+```
+
+---
+
+## AI Agent Integration
+
+- **[AGENTS.md](AGENTS.md)**: Architecture rules, conventions, and verification workflow for coding agents maintaining this repo.
+- **Structured Output**: Append `--json` to any command for deterministic machine parsing.
+- **Popup Safety**: `agb dismiss` only taps close buttons attached to verified popup containers or explicit modal buttons, and keeps Android runtime permission prompts opt-in (`--allow-permissions`).
+
+---
+
+## Testing
+
+Unit tests run completely offline (mocked `FastClient` / `AdbClient`, no device required):
+
+```console
+$ pytest tests/test_agb.py -v
+```
+
+---
+
+## Contributing
+
+Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change, and run `pytest tests/test_agb.py -v` before submitting.
+
+## Author
+
+- **hxxrith** — [https://github.com/hxxrith](https://github.com/hxxrith)

@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/hxxrith/agb/actions/workflows/ci.yml/badge.svg)](https://github.com/hxxrith/agb/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 0.8.0](https://img.shields.io/badge/Version-0.8.0-green.svg)](https://github.com/hxxrith/agb/releases)
+[![Version: 0.9.0](https://img.shields.io/badge/Version-0.9.0-green.svg)](https://github.com/hxxrith/agb/releases)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 
-<h1 align="center">agb — Agent Bridge v0.8.0</h1>
+<h1 align="center">agb — Agent Bridge v0.9.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
@@ -23,6 +23,15 @@ A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and con
 ---
 
 ## Changelogs
+
+### Changelog v0.9.0
+```text
+Added Unicode & Emoji support for `agb type` via uiautomator2 RPC `setText` with automatic `setClipboard` + paste fallback (also upgraded `agb clipboard` to use fast RPC first)
+Added `agb doctor` one-command health check (adb, u2.apk, USB/Wi-Fi devices, fast RPC daemon, warm indra-ocr worker, Pillow)
+Added `agb logs` (`logcat`) filtered by app PID (`--pkg`), level (`--level W|E|I`), substring (`--grep`), `--tail`, and `--clear`
+Exposed `doctor` and filtered `logs` inside `agb_device` MCP tool
+Expanded pytest suite to 34 offline unit tests
+```
 
 ### Changelog v0.8.0
 ```text
@@ -180,10 +189,12 @@ Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after
 | | `agb find <query>` | Search UI tree by text, `id:<res>`, `desc:<str>`, `role:<r>`, or `class:<c>` (`--cached` skips re-dump) |
 | | `agb screenshot` (`shot`) | Capture PNG (`--annotate` for `@eN` Set-of-Mark boxes, `--grid` for device-pixel tap grid, `--max-width N`, `-o path`) |
 | | `agb notifications` (`notifs`) | List active notifications (`--limit N`) |
-| | `agb clipboard [text]` (`clip`) | Read or write device clipboard |
+| | `agb clipboard [text]` (`clip`) | Read or write device clipboard (via fast RPC with `cmd clipboard` fallback) |
+| | `agb logs` (`logcat`) | Filtered Android logcat (`--pkg <pkg>`, `--level W\|E\|I`, `--grep <str>`, `--tail 40`, `--clear`) |
+| | `agb doctor` | One-command health check (`adb`, `u2.apk`, device, RPC daemon, `indra-ocr`, Pillow) |
 | **Interact** | `agb tap <target>` | Tap `@eN` / `eN`, `"Text"`, `id:<res>`, or `x,y` (`--fresh`, `--index N`) |
 | | `agb longpress <target>` | Long-press target (`--ms 800`) |
-| | `agb type <text>` | Type text safely (`-t <target>`, `--clear`, `--enter`, `--hide-keyboard`, `--fresh`) |
+| | `agb type <text>` | Type text including Unicode & emoji (`-t <target>`, `--clear`, `--enter`, `--hide-keyboard`, `--fresh`) |
 | | `agb hide-keyboard` | Dismiss soft keyboard only if currently visible |
 | | `agb swipe <spec>` | Raw finger swipe (`up\|down\|left\|right` or `x1,y1,x2,y2`, `--ms`, `--distance`) |
 | | `agb scroll <dir>` | Viewport scroll (`down\|up\|left\|right`; `scroll down` drags finger up) |

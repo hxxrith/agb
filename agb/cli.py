@@ -13,6 +13,7 @@ from . import __version__
 from .actions import (
     clipboard_op,
     close_app,
+    get_app_logs,
     get_current_activity,
     get_device_state,
     get_notifications,
@@ -21,6 +22,7 @@ from .actions import (
     longpress,
     open_target,
     press_key,
+    run_doctor,
     run_script,
     scroll_until,
     swipe,
@@ -130,6 +132,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_clip = sub.add_parser("clipboard", aliases=["clip"], help="Get or set device clipboard")
     p_clip.add_argument("text", nargs="?", help="Text to set (omit to read clipboard)")
+
+    p_logs = sub.add_parser("logs", aliases=["logcat"], help="Show filtered Android logcat output (by app/level)")
+    p_logs.add_argument("--pkg", help="Filter logs to a specific app package (resolves PID)")
+    p_logs.add_argument("--tail", type=int, default=40, help="Last N log lines (default 40)")
+    p_logs.add_argument("--level", default="W", help="Min log level: V|D|I|W|E|F (default W)")
+    p_logs.add_argument("--grep", help="Case-insensitive substring filter")
+    p_logs.add_argument("--clear", action="store_true", help="Clear device logcat ring buffer")
+
+    sub.add_parser("doctor", help="Check health of adb, device, fast RPC daemon, indra-ocr, and Pillow")
 
     # Interaction
     p_tap = sub.add_parser("tap", help="Tap @eN ref, text, id:<res>, or x,y coordinates")
@@ -297,8 +308,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         as_json = True
 
     try:
-        adb = AdbClient(serial=serial)
         cmd = args.command
+
+        if cmd == "doctor":
+            res = run_doctor(serial=serial)
+            lines = [f"[{c['status'].upper():4s}] {c['name']}: {c['detail']}" for c in res["checks"]]
+            _emit({"ok": res["healthy"], **res}, as_json=as_json, text="\n".join(lines))
+            return 0 if res["healthy"] else 1
+
+        adb = AdbClient(serial=serial)
 
         if cmd == "devices":
             devs = adb.list_devices()
@@ -430,6 +448,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd in {"clipboard", "clip"}:
             res = clipboard_op(adb, set_text=args.text)
             text = res["text"] if res["op"] == "get" else f"clipboard set ({len(res['text'])} chars)"
+            _emit({"ok": True, **res}, as_json=as_json, text=text)
+            return 0
+
+        if cmd in {"logs", "logcat"}:
+            res = get_app_logs(
+                adb,
+                package=args.pkg,
+                tail=args.tail,
+                level=args.level,
+                grep=args.grep,
+                clear=args.clear,
+            )
+            if res.get("cleared"):
+                text = "logcat buffer cleared"
+            else:
+                text = "\n".join(res["lines"]) if res["lines"] else "No matching log lines."
             _emit({"ok": True, **res}, as_json=as_json, text=text)
             return 0
 

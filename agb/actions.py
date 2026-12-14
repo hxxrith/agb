@@ -9,10 +9,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .adb import AdbClient, AdbError
+from .adb import AdbClient, AdbError, find_adb_binary
 from .annotate import save_screenshot
-from .fast import ensure_fast_client
-from .ocr import inspect_screen
+from .fast import daemon_status, ensure_fast_client, find_u2_apk
+from .ocr import find_indra_ocr_binary, find_indra_python, inspect_screen, ping_ocr_server
 from .popup import dismiss_popups
 from .ui import (
     UiElement,
@@ -245,20 +245,54 @@ def type_text(
         tapped = tap(adb, target, fresh=fresh)
         time.sleep(0.25)
 
+    fc = ensure_fast_client(adb)
+    method = "adb_input"
+
     if clear:
-        # Move to end, select all (Ctrl+A on API 28+ or repeated DEL fallback)
-        adb.shell("input keyevent 123")
-        adb.shell("input keycombination 113 29", check=False)
-        adb.shell("input keyevent 67")
-        # Also clear remaining characters safely if keycombination unsupported
-        adb.shell("input keyevent --longpress 67", check=False)
+        cleared = False
+        try:
+            cleared = fc.clear_text({"focused": True})
+        except AdbError:
+            cleared = False
+        if not cleared:
+            adb.shell("input keyevent 123")
+            adb.shell("input keycombination 113 29", check=False)
+            adb.shell("input keyevent 67")
+            adb.shell("input keyevent --longpress 67", check=False)
 
     if text:
-        escaped = _escape_android_input_text(text)
-        adb.shell(f"input text {escaped}")
+        needs_unicode = not text.isascii() or "\n" in text
+        if needs_unicode or clear:
+            # Prefer uiautomator2 RPC setText (supports full Unicode, emoji, symbols, newlines)
+            typed_ok = False
+            try:
+                typed_ok = fc.set_text(text, {"focused": True})
+                if typed_ok:
+                    method = "rpc_set_text"
+            except AdbError:
+                typed_ok = False
+
+            if not typed_ok and needs_unicode:
+                # Fallback for Unicode/emoji: setClipboard + KEYCODE_PASTE (279)
+                try:
+                    fc.set_clipboard(text)
+                    fc.press_key_code(KEY_MAP["paste"])
+                    typed_ok = True
+                    method = "clipboard_paste"
+                except AdbError:
+                    typed_ok = False
+
+            if not typed_ok:
+                escaped = _escape_android_input_text(text)
+                adb.shell(f"input text {escaped}")
+                method = "adb_input"
+        else:
+            escaped = _escape_android_input_text(text)
+            adb.shell(f"input text {escaped}")
+            method = "adb_input"
 
     if enter:
-        adb.shell("input keyevent 66")
+        fc.press_key_code(KEY_MAP["enter"])
 
     kb_hidden = False
     if hide_kb:
@@ -271,6 +305,7 @@ def type_text(
         "tapped": tapped,
         "cleared": clear,
         "enter": enter,
+        "method": method,
         "keyboard_hidden": kb_hidden,
     }
 
@@ -442,23 +477,188 @@ def _clean_notif_val(val: str) -> str:
 
 
 def clipboard_op(adb: AdbClient, set_text: str | None = None) -> dict[str, Any]:
-    """Read or set clipboard using Android `cmd clipboard` (API 29+) with graceful fallback."""
+    """Read or set clipboard via fast RPC daemon first, falling back to Android `cmd clipboard`."""
+    try:
+        fc = ensure_fast_client(adb)
+        if set_text is not None:
+            if fc.set_clipboard(set_text):
+                return {"action": "clipboard", "op": "set", "text": set_text, "method": "rpc"}
+        else:
+            val = fc.get_clipboard()
+            return {"action": "clipboard", "op": "get", "text": val, "method": "rpc"}
+    except AdbError:
+        pass
+
     if set_text is not None:
         safe = set_text.replace("'", "'\"'\"'")
         out = adb.shell(f"cmd clipboard set '{safe}'", check=False)
         if "Unknown command" in out or "Can't find service" in out or "not found" in out.lower():
-            # Try service call / broadcast fallback info
             raise AdbError(
                 f"Device Android shell does not support `cmd clipboard set`: {out.strip()}"
             )
-        return {"action": "clipboard", "op": "set", "text": set_text}
+        return {"action": "clipboard", "op": "set", "text": set_text, "method": "cmd"}
 
     out = adb.shell("cmd clipboard get", check=False)
     if "Unknown command" in out or "Can't find service" in out or "not found" in out.lower():
         raise AdbError(
             f"Device Android shell does not support `cmd clipboard get` on this Android version: {out.strip()}"
         )
-    return {"action": "clipboard", "op": "get", "text": out.strip()}
+    return {"action": "clipboard", "op": "get", "text": out.strip(), "method": "cmd"}
+
+
+def get_app_logs(
+    adb: AdbClient,
+    *,
+    package: str | None = None,
+    tail: int = 40,
+    level: str = "W",
+    grep: str | None = None,
+    clear: bool = False,
+) -> dict[str, Any]:
+    """Fetch filtered logcat output (scoped to a package PID when provided, or warnings/errors by default)."""
+    if clear:
+        adb.shell("logcat -c", check=False)
+        return {"action": "logs", "cleared": True, "lines": [], "count": 0}
+
+    lvl = level.strip().upper()[:1]
+    if lvl not in {"V", "D", "I", "W", "E", "F"}:
+        raise AdbError(f"Invalid log level {level!r}. Use V, D, I, W, E, or F.", exit_code=2)
+
+    pid: str | None = None
+    if package:
+        pid_out = adb.shell(f"pidof -s {package} 2>/dev/null || true", check=False).strip()
+        if pid_out.isdigit():
+            pid = pid_out
+
+    if pid:
+        cmd = f"logcat -d -v time --pid={pid} *:{lvl}"
+    else:
+        cmd = f"logcat -d -v time *:{lvl}"
+
+    raw = adb.shell(cmd, timeout=20.0, check=False)
+    lines = [ln for ln in raw.splitlines() if ln.strip() and not ln.startswith("--------- beginning of")]
+
+    if package and not pid:
+        pl = package.lower()
+        lines = [ln for ln in lines if pl in ln.lower()]
+
+    if grep:
+        gl = grep.lower()
+        lines = [ln for ln in lines if gl in ln.lower()]
+
+    if tail > 0 and len(lines) > tail:
+        lines = lines[-tail:]
+
+    return {
+        "action": "logs",
+        "package": package or "",
+        "pid": pid,
+        "level": lvl,
+        "count": len(lines),
+        "lines": lines,
+    }
+
+
+def run_doctor(serial: str | None = None) -> dict[str, Any]:
+    """Run a comprehensive health check of ADB, device, fast RPC daemon, indra-ocr, Pillow, and u2.apk."""
+    checks: list[dict[str, Any]] = []
+    ok_all = True
+
+    # 1. ADB binary
+    adb_bin = ""
+    try:
+        adb_bin = find_adb_binary()
+        checks.append({"name": "adb", "status": "ok", "detail": adb_bin})
+    except AdbError as exc:
+        ok_all = False
+        checks.append({"name": "adb", "status": "fail", "detail": str(exc)})
+
+    # 2. u2.apk (core fast RPC engine)
+    try:
+        u2_path = find_u2_apk()
+        checks.append({"name": "u2_apk", "status": "ok", "detail": str(u2_path)})
+    except AdbError as exc:
+        ok_all = False
+        checks.append({"name": "u2_apk", "status": "fail", "detail": str(exc)})
+
+    # 3. Devices & on-device RPC daemon
+    if adb_bin:
+        try:
+            adb = AdbClient(serial=serial, adb_path=adb_bin)
+            devs = adb.list_devices()
+            online = [d for d in devs if d.state == "device"]
+            if online:
+                summary = ", ".join(f"{d.serial} ({d.model or d.device or 'wifi'})" for d in online)
+                checks.append({"name": "device", "status": "ok", "detail": summary})
+                try:
+                    dst = daemon_status(adb)
+                    if dst["running"]:
+                        checks.append(
+                            {
+                                "name": "rpc_daemon",
+                                "status": "ok",
+                                "detail": f"127.0.0.1:{dst['local_port']} (ping={dst['ping_ms']}ms)",
+                            }
+                        )
+                    else:
+                        checks.append(
+                            {
+                                "name": "rpc_daemon",
+                                "status": "warn",
+                                "detail": "stopped (auto-starts on first UI/input call)",
+                            }
+                        )
+                except AdbError as exc:
+                    checks.append({"name": "rpc_daemon", "status": "warn", "detail": str(exc)})
+            else:
+                checks.append(
+                    {
+                        "name": "device",
+                        "status": "warn",
+                        "detail": "no online devices (connect USB or run `agb wifi connect`)",
+                    }
+                )
+        except AdbError as exc:
+            checks.append({"name": "device", "status": "warn", "detail": str(exc)})
+
+    # 4. indra-ocr CLI / Python + warm local OCR worker
+    ocr_bin = find_indra_ocr_binary()
+    ocr_py = find_indra_python()
+    ocr_ok, ocr_ms = ping_ocr_server()
+    if ocr_ok:
+        checks.append({"name": "indra_ocr", "status": "ok", "detail": f"warm worker running ({ocr_ms:.1f}ms)"})
+    elif ocr_bin or ocr_py:
+        checks.append(
+            {
+                "name": "indra_ocr",
+                "status": "ok",
+                "detail": f"installed ({ocr_bin or ocr_py}); warm worker auto-starts on `agb inspect`",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "indra_ocr",
+                "status": "warn",
+                "detail": "not installed (optional: pip install indra-ocr; falls back to gridded screenshot)",
+            }
+        )
+
+    # 5. Pillow (optional vision/grid overlay)
+    try:
+        import PIL
+
+        checks.append({"name": "pillow", "status": "ok", "detail": f"Pillow {PIL.__version__}"})
+    except ImportError:
+        checks.append(
+            {
+                "name": "pillow",
+                "status": "warn",
+                "detail": "not installed (optional: pip install Pillow for --annotate/--grid)",
+            }
+        )
+
+    return {"action": "doctor", "healthy": ok_all, "checks": checks}
 
 
 def wait_for_element(

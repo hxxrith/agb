@@ -2,6 +2,13 @@
 
 All notable changes to `agb` (Agent Bridge) are documented in this file.
 
+## [0.9.0] - 2026-12-15
+### Added
+- Full Unicode & emoji support in `agb type` via `uiautomator2` RPC `setText` with automatic `setClipboard` + `KEYCODE_PASTE` fallback (plus RPC-backed `agb clipboard`).
+- `agb doctor` one-command health check for `adb`, `u2.apk`, connected USB/Wi-Fi devices, on-device RPC daemon, warm `indra-ocr` worker, and Pillow.
+- `agb logs` (`logcat`) filtered by app package PID (`--pkg`), log level (`--level`), substring (`--grep`), `--tail`, and `--clear`.
+- Added `doctor` and `logs` support inside the `agb_device` MCP tool.
+
 ## [0.8.0] - 2026-12-15
 ### Added
 - Built-in zero-dependency stdio MCP (Model Context Protocol) server (`agb mcp`, `agb/mcp_server.py`) exposing 12 compact typed tools (`agb_state`, `agb_inspect`, `agb_find`, `agb_tap`, `agb_type`, `agb_scroll`, `agb_key`, `agb_app`, `agb_dismiss`, `agb_wait`, `agb_screenshot`, `agb_device`) with native base64 PNG image responses.

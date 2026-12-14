@@ -149,6 +149,21 @@ class FastClient:
     def press_key_code(self, code: int) -> bool:
         return bool(self.rpc("pressKeyCode", [int(code)], timeout=5.0))
 
+    def set_text(self, text: str, selector: dict[str, Any] | None = None) -> bool:
+        sel = selector or {"focused": True}
+        return bool(self.rpc("setText", [sel, text], timeout=6.0))
+
+    def clear_text(self, selector: dict[str, Any] | None = None) -> bool:
+        sel = selector or {"focused": True}
+        return bool(self.rpc("clearTextField", [sel], timeout=6.0))
+
+    def get_clipboard(self) -> str:
+        res = self.rpc("getClipboard", [], timeout=4.0)
+        return "" if res is None else str(res)
+
+    def set_clipboard(self, text: str, label: str = "agb") -> bool:
+        return bool(self.rpc("setClipboard", [label, text], timeout=4.0))
+
     def screenshot_bytes(self) -> bytes:
         res = self.rpc("takeScreenshot", [1, 100], timeout=10.0)
         if isinstance(res, str) and res:

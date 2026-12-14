@@ -9,7 +9,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agb.actions import _escape_android_input_text, hide_keyboard, run_script, scroll_until, swipe
+from agb.actions import (
+    _escape_android_input_text,
+    get_app_logs,
+    hide_keyboard,
+    run_doctor,
+    run_script,
+    scroll_until,
+    swipe,
+    type_text,
+)
 from agb.adb import AdbError, parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
@@ -180,7 +189,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.8.0" in capsys.readouterr().out
+    assert "agb 0.9.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -480,7 +489,7 @@ def test_mcp_initialize_and_tools_list():
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
     )
     assert init_resp["result"]["serverInfo"]["name"] == "agb"
-    assert init_resp["result"]["serverInfo"]["version"] == "0.8.0"
+    assert init_resp["result"]["serverInfo"]["version"] == "0.9.0"
 
     # Notification returns None
     assert handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
@@ -546,3 +555,53 @@ def test_mcp_serve_stdio_roundtrip():
     assert lines[0]["id"] == 1 and lines[0]["result"]["serverInfo"]["name"] == "agb"
     assert lines[1]["id"] == 2 and lines[1]["result"] == {}
     assert lines[2]["id"] == 3 and lines[2]["error"]["code"] == -32601
+
+
+def test_type_unicode_uses_rpc_set_text_and_clipboard_fallback(monkeypatch):
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.set_text.return_value = True
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+
+    res = type_text(fake_adb, "Ok siap 🙌🔥")
+    assert res["method"] == "rpc_set_text"
+    fake_fc.set_text.assert_called_once_with("Ok siap 🙌🔥", {"focused": True})
+
+    # When setText returns False, Unicode falls back to clipboard paste (KEYCODE_PASTE=279)
+    fake_fc.reset_mock()
+    fake_fc.set_text.return_value = False
+    res2 = type_text(fake_adb, "Salam 🌙")
+    assert res2["method"] == "clipboard_paste"
+    fake_fc.set_clipboard.assert_called_once_with("Salam 🌙")
+    fake_fc.press_key_code.assert_called_once_with(279)
+
+
+def test_get_app_logs_filters_by_pid_and_grep():
+    fake_adb = MagicMock()
+    fake_adb.shell.side_effect = [
+        "12345\n",
+        "--------- beginning of main\n"
+        "12-15 00:50:01.000 E/Shopee (12345): Network timeout\n"
+        "12-15 00:50:02.000 W/Shopee (12345): Retry attempt 1\n"
+        "12-15 00:50:03.000 E/Shopee (12345): NullPointerException\n",
+    ]
+    res = get_app_logs(fake_adb, package="com.shopee.my", level="W", grep="nullpointer", tail=10)
+    assert res["pid"] == "12345"
+    assert res["count"] == 1
+    assert "NullPointerException" in res["lines"][0]
+
+
+def test_run_doctor_reports_checks(monkeypatch):
+    monkeypatch.setattr("agb.actions.find_adb_binary", lambda: "/usr/bin/adb")
+    monkeypatch.setattr("agb.actions.find_u2_apk", lambda: Path("/tmp/u2.apk"))
+    fake_client = MagicMock()
+    fake_client.list_devices.return_value = []
+    monkeypatch.setattr("agb.actions.AdbClient", lambda **kw: fake_client)
+    monkeypatch.setattr("agb.actions.ping_ocr_server", lambda: (False, 0.0))
+    monkeypatch.setattr("agb.actions.find_indra_ocr_binary", lambda: "/usr/bin/indra-ocr")
+    monkeypatch.setattr("agb.actions.find_indra_python", lambda: None)
+
+    res = run_doctor()
+    assert res["healthy"] is True
+    names = [c["name"] for c in res["checks"]]
+    assert {"adb", "u2_apk", "device", "indra_ocr", "pillow"} <= set(names)

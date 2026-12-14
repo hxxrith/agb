@@ -12,6 +12,7 @@ from typing import Any, TextIO
 from . import __version__
 from .actions import (
     close_app,
+    get_app_logs,
     get_device_state,
     get_notifications,
     hide_keyboard,
@@ -19,6 +20,7 @@ from .actions import (
     longpress,
     open_target,
     press_key,
+    run_doctor,
     scroll_until,
     swipe,
     tap,
@@ -197,7 +199,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "agb_device",
-        "description": "Wireless ADB management (status/enable/pair/connect/disconnect), active notifications, or raw adb shell command.",
+        "description": "Wireless ADB management (status/enable/pair/connect/disconnect), health doctor, filtered app logcat, active notifications, or raw adb shell.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -205,6 +207,11 @@ TOOLS: list[dict[str, Any]] = [
                 "endpoint": {"type": "string", "description": "IP or IP:PORT (for wifi pair/connect/disconnect)"},
                 "code": {"type": "string", "description": "6-digit pairing code (for wifi pair)"},
                 "port": {"type": "integer", "description": "TCP port for wifi enable (default 5555)"},
+                "doctor": {"type": "boolean", "description": "If true, run agb doctor health check"},
+                "logs": {"type": "boolean", "description": "If true, fetch filtered logcat"},
+                "logs_pkg": {"type": "string", "description": "Package filter for logs"},
+                "logs_level": {"type": "string", "description": "Min logcat level V|D|I|W|E|F (default W)"},
+                "logs_tail": {"type": "integer", "description": "Max log lines (default 40)"},
                 "notifications": {"type": "boolean", "description": "If true, list active Android notifications"},
                 "shell_cmd": {"type": "string", "description": "Run a raw adb shell command"},
                 "serial": {"type": "string"},
@@ -412,6 +419,16 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
             return {"content": content, "isError": False}
 
         if name == "agb_device":
+            if args.get("doctor"):
+                return _json_result(run_doctor(serial=serial))
+            if args.get("logs") or args.get("logs_pkg"):
+                res = get_app_logs(
+                    adb,
+                    package=args.get("logs_pkg"),
+                    tail=int(args.get("logs_tail", 40)),
+                    level=str(args.get("logs_level", "W")),
+                )
+                return _json_result(res)
             if args.get("wifi_action"):
                 wact = str(args["wifi_action"]).lower()
                 if wact == "status":

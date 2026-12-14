@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from agb.actions import _escape_android_input_text, hide_keyboard, run_script, scroll_until, swipe
-from agb.adb import parse_devices_output
+from agb.adb import AdbError, parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
 from agb.popup import detect_popup, dismiss_popups
@@ -20,6 +20,14 @@ from agb.ui import (
     parse_ui_xml,
     resolve_target,
     save_snapshot,
+)
+from agb.wifi import (
+    load_last_endpoint,
+    normalize_endpoint,
+    parse_wlan_ip,
+    wifi_connect,
+    wifi_disconnect,
+    wifi_pair,
 )
 
 SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
@@ -170,7 +178,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.3.0" in capsys.readouterr().out
+    assert "agb 0.4.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -309,3 +317,41 @@ def test_run_script_stdin_and_do_chaining(monkeypatch, capsys):
     # Test `agb do` rejects nested `do`
     rc = main(["do", "do state"])
     assert rc == 2
+
+
+def test_wifi_ip_and_endpoint_helpers():
+    route_out = "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.42"
+    assert parse_wlan_ip(route_out) == "192.168.1.42"
+
+    addr_out = "inet 10.0.0.15/24 brd 10.0.0.255 scope global wlan0"
+    assert parse_wlan_ip(addr_out) == "10.0.0.15"
+
+    assert normalize_endpoint("192.168.1.42") == "192.168.1.42:5555"
+    assert normalize_endpoint("192.168.1.42:41235") == "192.168.1.42:41235"
+
+
+def test_wifi_connect_pair_disconnect(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+
+    fake_adb = MagicMock()
+    fake_adb._run.return_value = MagicMock(returncode=0, stdout="connected to 192.168.1.42:5555", stderr="")
+
+    res = wifi_connect(fake_adb, "192.168.1.42")
+    assert res["endpoint"] == "192.168.1.42:5555"
+    assert load_last_endpoint() == "192.168.1.42:5555"
+
+    # Reconnect without args uses cached endpoint
+    res2 = wifi_connect(fake_adb, None)
+    assert res2["endpoint"] == "192.168.1.42:5555"
+
+    # Pair requires explicit host:port
+    with pytest.raises(AdbError):
+        wifi_pair(fake_adb, "192.168.1.42", "123456")
+
+    fake_adb._run.return_value = MagicMock(returncode=0, stdout="Successfully paired to 192.168.1.42:37123", stderr="")
+    res_p = wifi_pair(fake_adb, "192.168.1.42:37123", "123456")
+    assert res_p["endpoint"] == "192.168.1.42:37123"
+
+    fake_adb._run.return_value = MagicMock(returncode=0, stdout="disconnected everything", stderr="")
+    res_d = wifi_disconnect(fake_adb, None)
+    assert res_d["endpoint"] == "all"

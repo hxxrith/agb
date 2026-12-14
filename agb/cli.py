@@ -33,6 +33,7 @@ from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
 from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
+from .wifi import wifi_connect, wifi_disconnect, wifi_enable, wifi_pair, wifi_status
 
 
 def _emit(payload: Any, *, as_json: bool, text: str | None = None) -> None:
@@ -203,6 +204,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="start | stop | restart | status",
     )
     p_daemon.add_argument("--port", type=int, default=0, help="Local forwarded TCP port (default: auto)")
+
+    # Wireless ADB debugging
+    p_wifi = sub.add_parser(
+        "wifi",
+        aliases=["wireless"],
+        help="Wireless ADB debugging (enable over USB, Android 11+ pair, connect, disconnect, status)",
+    )
+    wifi_sub = p_wifi.add_subparsers(dest="wifi_action", metavar="<action>")
+
+    p_we = wifi_sub.add_parser("enable", help="Switch USB device to Wi-Fi ADB (tcpip) and connect")
+    p_we.add_argument("--port", type=int, default=5555, help="TCP port (default 5555)")
+
+    p_wp = wifi_sub.add_parser("pair", help="Pair Android 11+ Wireless Debugging (<ip:port> <code>)")
+    p_wp.add_argument("endpoint", help="Pairing IP:PORT shown on device")
+    p_wp.add_argument("code", help="6-digit pairing code shown on device")
+
+    p_wc = wifi_sub.add_parser("connect", help="Connect to wireless device (or last saved IP if omitted)")
+    p_wc.add_argument("endpoint", nargs="?", help="Device IP or IP:PORT (default port 5555)")
+
+    p_wd = wifi_sub.add_parser("disconnect", help="Disconnect wireless device (or all if omitted)")
+    p_wd.add_argument("endpoint", nargs="?", help="Optional IP:PORT to disconnect")
+
+    wifi_sub.add_parser("status", help="Show device Wi-Fi IP and active wireless/USB connections")
 
     # Passthrough
     p_shell = sub.add_parser("shell", help="Run raw adb shell command")
@@ -554,6 +578,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
                 return 0 if res["running"] else 1
+
+        if cmd in {"wifi", "wireless"}:
+            wact = args.wifi_action or "status"
+            if wact == "enable":
+                res = wifi_enable(adb, port=args.port)
+                text = (
+                    f"wireless enabled: {res['endpoint']} ({res['output']})\n"
+                    f"Safe to unplug USB. Use `agb -s {res['endpoint']} ...` if USB stays plugged in."
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0
+            if wact == "pair":
+                res = wifi_pair(adb, args.endpoint, args.code)
+                _emit({"ok": True, **res}, as_json=as_json, text=res["output"] or f"paired {res['endpoint']}")
+                return 0
+            if wact == "connect":
+                res = wifi_connect(adb, target=args.endpoint)
+                _emit({"ok": True, **res}, as_json=as_json, text=res["output"] or f"connected {res['endpoint']}")
+                return 0
+            if wact == "disconnect":
+                res = wifi_disconnect(adb, target=args.endpoint)
+                _emit({"ok": True, **res}, as_json=as_json, text=res["output"] or f"disconnected {res['endpoint']}")
+                return 0
+            if wact == "status":
+                res = wifi_status(adb)
+                w_list = ", ".join(f"{d['serial']} ({d['state']})" for d in res["wireless_devices"]) or "none"
+                u_list = ", ".join(f"{d['serial']} ({d['state']})" for d in res["usb_devices"]) or "none"
+                text = (
+                    f"device_ip={res['device_ip'] or '-'}\n"
+                    f"wireless={w_list}\n"
+                    f"usb={u_list}\n"
+                    f"last_endpoint={res['last_endpoint'] or '-'}"
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0
 
         if cmd == "shell":
             cmd_str = " ".join(args.cmd).strip()

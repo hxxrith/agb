@@ -1,12 +1,12 @@
 <div align="center">
 
-[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-green.svg)](https://github.com/hxxrith/agb)
+[![Version: 0.4.0](https://img.shields.io/badge/Version-0.4.0-green.svg)](https://github.com/hxxrith/agb)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 [![Maintained: Yes](https://img.shields.io/badge/Maintained-yes-green.svg)](https://github.com/hxxrith/agb/graphs/commit-activity)
-[![Tests: 19 Passing](https://img.shields.io/badge/Tests-19%20passing-success.svg)](tests/test_agb.py)
+[![Tests: 21 Passing](https://img.shields.io/badge/Tests-21%20passing-success.svg)](tests/test_agb.py)
 
-<h1 align="center">agb — Agent Bridge v0.3.0</h1>
+<h1 align="center">agb — Agent Bridge v0.4.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.
@@ -23,6 +23,17 @@ A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and con
 ---
 
 ## Changelogs
+
+### Changelog v0.4.0
+```text
+Added Wireless ADB Debugging (`agb wifi` / `agb wireless`):
+  - `agb wifi enable [--port 5555]` (auto-detects USB device Wi-Fi IP, enables tcpip, connects wirelessly)
+  - `agb wifi pair <ip:port> <code>` (Android 11+ Wireless Debugging pairing)
+  - `agb wifi connect [ip[:port]]` (connects or reconnects to last saved wireless endpoint)
+  - `agb wifi disconnect [ip:port]` (disconnects one or all wireless devices)
+  - `agb wifi status` (shows device wlan0 IP and active wireless/USB connections)
+Expanded pytest suite to 21 offline unit tests
+```
 
 ### Changelog v0.3.0
 ```text
@@ -148,6 +159,11 @@ Global flags (`-s <serial>` / `AGB_SERIAL`, `--json`) can appear before or after
 | | `agb do "<cmd1>" "<cmd2>" ...` | Chain multiple `agb` commands in a single process (zero Python startup tax) |
 | | `agb run <steps.json\|->` | Execute a JSON array of steps from file or stdin (`-`) |
 | **Daemon** | `agb daemon start\|stop\|restart\|status` | Manage persistent on-device `uiautomator2` JSON-RPC daemon (auto-started on demand) |
+| **Wireless** | `agb wifi enable [--port 5555]` | Switch USB device to Wi-Fi ADB (`tcpip`) and connect automatically |
+| | `agb wifi pair <ip:port> <code>` | Pair with Android 11+ Wireless Debugging |
+| | `agb wifi connect [ip[:port]]` | Connect wirelessly (or reconnect to last saved IP if omitted) |
+| | `agb wifi disconnect [ip:port]` | Disconnect wireless device (or all if omitted) |
+| | `agb wifi status` | Show device Wi-Fi IP and active wireless/USB connections |
 | **Passthrough** | `agb shell <cmd...>` | Run raw `adb shell` command |
 | | `agb adb <args...>` | Raw passthrough to underlying `adb` |
 

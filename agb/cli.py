@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 import time
@@ -33,6 +34,7 @@ from .actions import (
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
+from .headless import headless_status, list_displays, start_headless, stop_headless
 from .mcp_server import serve_stdio
 from .ocr import inspect_screen, ping_ocr_server, stop_ocr_server
 from .popup import dismiss_popups
@@ -75,6 +77,16 @@ def _extract_global_flags(argv: Sequence[str]) -> tuple[str | None, bool, list[s
             serial = tok.split("=", 1)[1]
             i += 1
             continue
+        if not passthrough and tok in {"-d", "--display"}:
+            if i + 1 >= len(argv):
+                raise AdbError("Missing value for -d/--display", exit_code=2)
+            os.environ["AGB_DISPLAY"] = argv[i + 1]
+            i += 2
+            continue
+        if not passthrough and tok.startswith("--display="):
+            os.environ["AGB_DISPLAY"] = tok.split("=", 1)[1]
+            i += 1
+            continue
         rest.append(tok)
         i += 1
     return serial, as_json, rest
@@ -86,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="agb (Agent Bridge) — adb-like CLI for AI agents to inspect and control Android apps.",
     )
     p.add_argument("-s", "--serial", help="Target device serial (or set AGB_SERIAL)")
+    p.add_argument("-d", "--display", type=int, help="Target display ID (e.g. hidden virtual display ID)")
     p.add_argument("--json", action="store_true", help="Emit structured JSON output")
     p.add_argument("-V", "--version", action="version", version=f"agb {__version__}")
 
@@ -228,6 +241,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run built-in stdio MCP (Model Context Protocol) server for AI clients")
 
+    # Headless hidden virtual display
+    p_hl = sub.add_parser(
+        "headless",
+        aliases=["vd"],
+        help="Run apps on a hidden Android virtual display (main phone screen stays untouched)",
+    )
+    hl_sub = p_hl.add_subparsers(dest="headless_action", metavar="<action>")
+
+    p_hls = hl_sub.add_parser("start", help="Create hidden virtual display via scrcpy --new-display --no-window")
+    p_hls.add_argument("--size", default="720x1544", help="Virtual display WxH (default 720x1544)")
+    p_hls.add_argument("--dpi", type=int, default=320, help="Virtual display DPI (default 320)")
+
+    hl_sub.add_parser("stop", help="Stop hidden virtual display and return to main display 0")
+    hl_sub.add_parser("status", help="Show active hidden virtual display status")
+    hl_sub.add_parser("displays", help="List all Android displays on the device")
+
     # Persistent RPC daemon (auto-started on demand)
     p_daemon = sub.add_parser("daemon", help="Manage persistent on-device RPC daemon")
     p_daemon.add_argument(
@@ -316,6 +345,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"ok": res["healthy"], **res}, as_json=as_json, text="\n".join(lines))
             return 0 if res["healthy"] else 1
 
+        if cmd in {"pause", "delay"}:
+            secs = max(0.0, float(args.seconds))
+            time.sleep(secs)
+            _emit({"ok": True, "action": "pause", "seconds": secs}, as_json=as_json, text=f"paused {secs:g}s")
+            return 0
+
+        if cmd == "mcp":
+            return serve_stdio()
+
+        if cmd == "do":
+            step_results: list[dict[str, Any]] = []
+            for idx, step_str in enumerate(args.steps, start=1):
+                tokens = shlex.split(step_str)
+                if not tokens:
+                    continue
+                if tokens[0] == "do":
+                    raise AdbError("Nested `do` commands are not allowed.", exit_code=2)
+                sub_argv: list[str] = []
+                if serial:
+                    sub_argv.extend(["-s", serial])
+                if as_json:
+                    sub_argv.append("--json")
+                sub_argv.extend(tokens)
+                rc = main(sub_argv)
+                step_results.append({"step": idx, "command": step_str, "exit_code": rc})
+                if rc != 0:
+                    return rc
+            return 0
+
         adb = AdbClient(serial=serial)
 
         if cmd == "devices":
@@ -377,9 +435,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode = res["mode"]
             if mode in {"ui_tree", "indra_ocr"}:
                 snap = res["snapshot"]
-                header = f"# inspect mode={mode} serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+                cap = res.get("captcha")
+                header = (
+                    f"# inspect mode={mode} serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+                    + (f" captcha_detected={cap!r} (human action required)" if cap else "")
+                )
                 lines = [header, *(e.format_line() for e in snap.elements)]
-                _emit({"ok": True, "mode": mode, **snap.to_dict()}, as_json=as_json, text="\n".join(lines))
+                _emit(
+                    {"ok": True, "mode": mode, "captcha": cap, **snap.to_dict()},
+                    as_json=as_json,
+                    text="\n".join(lines),
+                )
                 return 0
             fb = res["fallback"]
             text = (
@@ -621,26 +687,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        if cmd == "do":
-            step_results: list[dict[str, Any]] = []
-            for idx, step_str in enumerate(args.steps, start=1):
-                tokens = shlex.split(step_str)
-                if not tokens:
-                    continue
-                if tokens[0] == "do":
-                    raise AdbError("Nested `do` commands are not allowed.", exit_code=2)
-                sub_argv: list[str] = []
-                if serial:
-                    sub_argv.extend(["-s", serial])
-                if as_json:
-                    sub_argv.append("--json")
-                sub_argv.extend(tokens)
-                rc = main(sub_argv)
-                step_results.append({"step": idx, "command": step_str, "exit_code": rc})
-                if rc != 0:
-                    return rc
-            return 0
-
         if cmd == "daemon":
             act = args.daemon_action
             if act in {"start", "restart"}:
@@ -711,14 +757,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
                 return 0
 
-        if cmd in {"pause", "delay"}:
-            secs = max(0.0, float(args.seconds))
-            time.sleep(secs)
-            _emit({"ok": True, "action": "pause", "seconds": secs}, as_json=as_json, text=f"paused {secs:g}s")
-            return 0
-
-        if cmd == "mcp":
-            return serve_stdio()
+        if cmd in {"headless", "vd"}:
+            hact = args.headless_action or "status"
+            if hact == "start":
+                res = start_headless(adb, size=args.size, dpi=args.dpi)
+                text = (
+                    f"headless {res['status']} serial={res['serial']} "
+                    f"display_id={res['display_id']} size={res['size']} dpi={res['dpi']} (pid={res['pid']})\n"
+                    f"All subsequent `agb` commands now run invisibly on display {res['display_id']}. "
+                    f"Run `agb headless stop` when finished."
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0
+            if hact == "stop":
+                res = stop_headless(adb)
+                _emit({"ok": True, **res}, as_json=as_json, text=f"headless stopped (display {res['display_id']})")
+                return 0
+            if hact == "displays":
+                ds = list_displays(adb)
+                lines = [
+                    f"display={d['display_id']} name={d['name']!r} {d['width']}x{d['height']}@{d['dpi']}dpi virtual={d['virtual']}"
+                    for d in ds
+                ]
+                _emit({"ok": True, "displays": ds}, as_json=as_json, text="\n".join(lines) or "No displays found.")
+                return 0
+            res = headless_status(adb)
+            text = (
+                f"headless active serial={res['serial']} display_id={res['display_id']} size={res['size']} pid={res['pid']}"
+                if res["active"]
+                else f"headless inactive serial={res['serial']} (using main display 0)"
+            )
+            _emit({"ok": True, **res}, as_json=as_json, text=text)
+            return 0 if res["active"] else 1
 
         if cmd == "shell":
             cmd_str = " ".join(args.cmd).strip()

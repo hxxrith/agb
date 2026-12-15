@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .adb import AdbClient, AdbError
 from .fast import ensure_fast_client
+from .headless import get_active_display_id
 from .ui import UiElement, UiSnapshot
 
 PALETTE = [
@@ -22,7 +23,12 @@ PALETTE = [
 ]
 
 
-def capture_screenshot_bytes(adb: AdbClient) -> bytes:
+def capture_screenshot_bytes(adb: AdbClient, *, display_id: int | None = None) -> bytes:
+    did = display_id if display_id is not None else get_active_display_id(adb._explicit_serial)
+    if did and did > 0:
+        data = adb.exec_out(["screencap", "-d", str(did), "-p"], timeout=20.0)
+        if data and data.startswith(b"\x89PNG"):
+            return data
     fc = ensure_fast_client(adb)
     data = fc.screenshot_bytes()
     if not data or not (data.startswith(b"\x89PNG") or data.startswith(b"\xff\xd8")):

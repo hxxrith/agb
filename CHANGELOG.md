@@ -2,6 +2,17 @@
 
 All notable changes to `agb` (Agent Bridge) are documented in this file.
 
+## [0.10.0] - 2026-12-15
+### Added
+- Headless mode (`agb headless start|stop|status|displays`, alias `vd`) via hidden Android virtual display (`scrcpy --new-display --no-window`) and global `-d`/`--display`/`AGB_DISPLAY` routing across UI snapshots, taps, typing, scrolling, screenshots, and `agb_device` MCP tool.
+- CAPTCHA/human-verification detection (`detect_captcha`) in `agb inspect` OCR results so agents immediately stop and notify the user instead of retrying or guessing.
+
+### Fixed
+- Auto-retry once (280 ms) in `capture_snapshot()` when Android returns a transient 0-element UI tree during transitions/tab switches.
+- Route multi-character ASCII typing through `setText` / clipboard paste (`KEYCODE_PASTE`) before falling back to `adb shell input text` to prevent dropped characters.
+- Allow `agb pause`, `agb delay`, `agb mcp`, and `agb do` (when steps don't invoke ADB) to run without requiring `adb` on `PATH` (fixes GitHub Actions CI `test_pause_command_in_do`).
+- Migrated `pyproject.toml` license metadata to PEP 639 SPDX format (`license = "MIT"`, `license-files = ["LICENSE"]`).
+
 ## [0.9.0] - 2026-12-15
 ### Added
 - Full Unicode & emoji support in `agb type` via `uiautomator2` RPC `setText` with automatic `setClipboard` + `KEYCODE_PASTE` fallback (plus RPC-backed `agb clipboard`).

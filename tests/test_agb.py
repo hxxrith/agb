@@ -13,19 +13,23 @@ from agb.actions import (
     _escape_android_input_text,
     get_app_logs,
     hide_keyboard,
+    open_target,
     run_doctor,
     run_script,
     scroll_until,
     swipe,
+    tap,
     type_text,
 )
 from agb.adb import AdbError, parse_devices_output
 from agb.annotate import save_screenshot
 from agb.cli import _extract_global_flags, main
+from agb.headless import get_active_display_id, parse_displays_output
 from agb.mcp_server import TOOLS, handle_message, serve_stdio
-from agb.ocr import inspect_screen, parse_indra_json
+from agb.ocr import detect_captcha, inspect_screen, parse_indra_json
 from agb.popup import detect_popup, dismiss_popups
 from agb.ui import (
+    capture_snapshot,
     find_elements,
     load_snapshot,
     parse_ui_xml,
@@ -189,7 +193,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.9.0" in capsys.readouterr().out
+    assert "agb 0.10.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -401,7 +405,12 @@ def test_screenshot_with_coordinate_grid(tmp_path, monkeypatch):
     assert info["width"] == 360
 
 
-def test_pause_command_in_do(capsys):
+def test_pause_command_in_do(monkeypatch, capsys):
+    # Must work on machines/CI runners where `adb` is not installed on PATH.
+    monkeypatch.setattr(
+        "agb.adb.find_adb_binary",
+        lambda: (_ for _ in ()).throw(AdbError("adb not found on PATH")),
+    )
     rc = main(["do", "pause 0", "delay 0"])
     assert rc == 0
     out = capsys.readouterr().out
@@ -489,7 +498,7 @@ def test_mcp_initialize_and_tools_list():
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
     )
     assert init_resp["result"]["serverInfo"]["name"] == "agb"
-    assert init_resp["result"]["serverInfo"]["version"] == "0.9.0"
+    assert init_resp["result"]["serverInfo"]["version"] == "0.10.0"
 
     # Notification returns None
     assert handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
@@ -605,3 +614,74 @@ def test_run_doctor_reports_checks(monkeypatch):
     assert res["healthy"] is True
     names = [c["name"] for c in res["checks"]]
     assert {"adb", "u2_apk", "device", "indra_ocr", "pillow"} <= set(names)
+
+
+def test_capture_snapshot_retries_transient_empty_hierarchy(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    empty_xml = "<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation='0' />"
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.dump_hierarchy.side_effect = [empty_xml, SAMPLE_XML]
+    monkeypatch.setattr("agb.ui.ensure_fast_client", lambda adb: fake_fc)
+
+    snap = capture_snapshot(fake_adb, save=True)
+    assert len(snap.elements) == 4
+    assert fake_fc.dump_hierarchy.call_count == 2
+
+
+def test_detect_captcha_flags_slider_puzzle():
+    raw = json.dumps(
+        {"lines": [{"box": [223, 706, 579, 728], "text": "Please slide to complete the puzzle", "conf": 1.0}]}
+    )
+    snap = parse_indra_json(raw, serial="DEV1", package="com.shopee.my")
+    assert detect_captcha(snap) == "Please slide to complete the puzzle"
+    assert detect_captcha(parse_ui_xml(SAMPLE_XML, serial="DEV1")) is None
+
+
+def test_type_multichar_ascii_avoids_adb_drop(monkeypatch):
+    fake_adb = MagicMock()
+    fake_fc = MagicMock(serial="DEV1")
+    fake_fc.set_text.return_value = False
+    fake_fc.set_clipboard.return_value = True
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+
+    res = type_text(fake_adb, "usb c cable")
+    assert res["method"] == "clipboard_paste"
+    fake_fc.set_clipboard.assert_called_once_with("usb c cable")
+    fake_fc.press_key_code.assert_called_once_with(279)
+
+
+def test_headless_parse_displays_output():
+    raw = """
+    mDisplayId=0
+      DisplayDeviceInfo{"Built-in Screen": uniqueId="local:0", 720 x 1544, density 320}
+    mDisplayId=2
+      DisplayDeviceInfo{"scrcpy": uniqueId="virtual:com.genymobile.scrcpy", 720 x 1544, density 320}
+    """
+    displays = parse_displays_output(raw)
+    assert len(displays) == 2
+    assert displays[0]["display_id"] == 0 and displays[0]["virtual"] is False
+    assert displays[1]["display_id"] == 2 and displays[1]["virtual"] is True
+    assert displays[1]["name"] == "scrcpy"
+
+
+def test_headless_display_routing_for_tap_and_open(monkeypatch):
+    monkeypatch.setenv("AGB_DISPLAY", "2")
+    assert get_active_display_id() == 2
+
+    fake_adb = MagicMock()
+    fake_adb._explicit_serial = "DEV1"
+    res_tap = tap(fake_adb, "360,800")
+    assert res_tap["display_id"] == 2
+    fake_adb.shell.assert_called_with("input -d 2 tap 360 800")
+
+    fake_adb.reset_mock()
+    fake_adb.shell.side_effect = [
+        "package:com.whatsapp\n",
+        "priority=0\ncom.whatsapp/.Main\n",
+        "Starting: Intent { cmp=com.whatsapp/.Main }\n",
+    ]
+    res_open = open_target(fake_adb, "whatsapp")
+    assert res_open["display_id"] == 2
+    assert res_open["component"] == "com.whatsapp/.Main"
+    assert fake_adb.shell.call_args_list[-1][0][0] == "am start --display 2 -n com.whatsapp/.Main"

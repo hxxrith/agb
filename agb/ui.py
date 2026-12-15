@@ -13,6 +13,7 @@ from typing import Any
 
 from .adb import AdbClient, AdbError
 from .fast import FastClient, ensure_fast_client
+from .headless import get_active_display_id
 
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 REF_RE = re.compile(r"^@?e(\d+)$", re.IGNORECASE)
@@ -401,10 +402,17 @@ def parse_ui_xml(
     )
 
 
-def dump_ui_xml(adb: AdbClient, *, compressed: bool = False, fast: FastClient | None = None) -> str:
+def dump_ui_xml(
+    adb: AdbClient,
+    *,
+    compressed: bool = False,
+    fast: FastClient | None = None,
+    display_id: int | None = None,
+) -> str:
     """Dump the current Android UI hierarchy XML via the persistent fast RPC daemon."""
     fc = fast or ensure_fast_client(adb)
-    return fc.dump_hierarchy(compressed=compressed)
+    did = display_id if display_id is not None else get_active_display_id(fc.serial or adb._explicit_serial)
+    return fc.dump_hierarchy(compressed=compressed, display_id=did)
 
 
 def capture_snapshot(
@@ -417,18 +425,27 @@ def capture_snapshot(
     compressed: bool = False,
     save: bool = True,
     fast: FastClient | None = None,
+    display_id: int | None = None,
 ) -> UiSnapshot:
     fc = fast or ensure_fast_client(adb)
     serial = fc.serial or adb.resolve_serial()
-    xml_text = dump_ui_xml(adb, compressed=compressed, fast=fc)
-    snap = parse_ui_xml(
-        xml_text,
-        serial=serial,
-        interactive_only=interactive_only,
-        include_all=include_all,
-        max_elements=max_elements,
-        tail=tail,
-    )
+    did = display_id if display_id is not None else get_active_display_id(serial)
+    snap: UiSnapshot | None = None
+    # Retry once if Android returned a transient empty hierarchy mid-animation/tab transition
+    for attempt in range(2):
+        xml_text = dump_ui_xml(adb, compressed=compressed, fast=fc, display_id=did)
+        snap = parse_ui_xml(
+            xml_text,
+            serial=serial,
+            interactive_only=interactive_only,
+            include_all=include_all,
+            max_elements=max_elements,
+            tail=tail,
+        )
+        if snap.elements or attempt == 1:
+            break
+        time.sleep(0.28)
+    assert snap is not None
     if save:
         save_snapshot(snap)
     return snap

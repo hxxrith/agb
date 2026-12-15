@@ -132,8 +132,15 @@ class FastClient:
         res = self.rpc("deviceInfo", [], timeout=3.0)
         return res if isinstance(res, dict) else {}
 
-    def dump_hierarchy(self, *, compressed: bool = False, max_depth: int = 50) -> str:
-        res = self.rpc("dumpWindowHierarchy", [compressed, int(max_depth)], timeout=12.0)
+    def dump_hierarchy(
+        self, *, compressed: bool = False, max_depth: int = 50, display_id: int | None = None
+    ) -> str:
+        params: list[Any] = (
+            [compressed, int(max_depth), False, int(display_id)]
+            if display_id and display_id > 0
+            else [compressed, int(max_depth)]
+        )
+        res = self.rpc("dumpWindowHierarchy", params, timeout=12.0)
         if not isinstance(res, str) or "<hierarchy" not in res:
             raise AdbError("Fast daemon dumpWindowHierarchy returned empty/invalid XML")
         return res

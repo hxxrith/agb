@@ -12,6 +12,7 @@ from typing import Any
 from .adb import AdbClient, AdbError, find_adb_binary
 from .annotate import save_screenshot
 from .fast import daemon_status, ensure_fast_client, find_u2_apk
+from .headless import get_active_display_id, load_headless_meta
 from .ocr import find_indra_ocr_binary, find_indra_python, inspect_screen, ping_ocr_server
 from .popup import dismiss_popups
 from .ui import (
@@ -168,13 +169,18 @@ def get_device_state(adb: AdbClient) -> dict[str, Any]:
 
 def tap(adb: AdbClient, target: str, *, fresh: bool = False, index: int = 0) -> dict[str, Any]:
     x, y, elem = resolve_target(adb, target, fresh=fresh, index=index)
-    fc = ensure_fast_client(adb)
-    fc.click(x, y)
+    did = get_active_display_id(adb._explicit_serial)
+    if did and did > 0:
+        adb.shell(f"input -d {did} tap {x} {y}")
+    else:
+        fc = ensure_fast_client(adb)
+        fc.click(x, y)
     return {
         "action": "tap",
         "target": target,
         "x": x,
         "y": y,
+        "display_id": did or 0,
         "element": elem.to_dict() if elem else None,
     }
 
@@ -183,20 +189,27 @@ def longpress(
     adb: AdbClient, target: str, *, duration_ms: int = 800, fresh: bool = False, index: int = 0
 ) -> dict[str, Any]:
     x, y, elem = resolve_target(adb, target, fresh=fresh, index=index)
-    fc = ensure_fast_client(adb)
-    fc.swipe(x, y, x, y, duration_ms=duration_ms)
+    did = get_active_display_id(adb._explicit_serial)
+    if did and did > 0:
+        adb.shell(f"input -d {did} swipe {x} {y} {x} {y} {duration_ms}")
+    else:
+        fc = ensure_fast_client(adb)
+        fc.swipe(x, y, x, y, duration_ms=duration_ms)
     return {
         "action": "longpress",
         "target": target,
         "x": x,
         "y": y,
         "duration_ms": duration_ms,
+        "display_id": did or 0,
         "element": elem.to_dict() if elem else None,
     }
 
 
 def press_key(adb: AdbClient, key: str) -> dict[str, Any]:
     k = key.strip().lower()
+    did = get_active_display_id(adb._explicit_serial)
+    dflag = f"-d {did} " if (did and did > 0) else ""
     if k.isdigit():
         code = int(k)
         key_name = k
@@ -204,14 +217,17 @@ def press_key(adb: AdbClient, key: str) -> dict[str, Any]:
         code = KEY_MAP[k]
         key_name = k
     elif k.upper().startswith("KEYCODE_"):
-        adb.shell(f"input keyevent {k.upper()}")
-        return {"action": "key", "key": k.upper(), "code": None}
+        adb.shell(f"input {dflag}keyevent {k.upper()}")
+        return {"action": "key", "key": k.upper(), "code": None, "display_id": did or 0}
     else:
         known = ", ".join(sorted(KEY_MAP.keys()))
         raise AdbError(f"Unknown key {key!r}. Use a numeric keycode, KEYCODE_*, or one of: {known}")
-    fc = ensure_fast_client(adb)
-    fc.press_key_code(code)
-    return {"action": "key", "key": key_name, "code": code}
+    if did and did > 0:
+        adb.shell(f"input -d {did} keyevent {code}")
+    else:
+        fc = ensure_fast_client(adb)
+        fc.press_key_code(code)
+    return {"action": "key", "key": key_name, "code": code, "display_id": did or 0}
 
 
 def is_keyboard_visible(adb: AdbClient) -> bool:
@@ -261,10 +277,11 @@ def type_text(
             adb.shell("input keyevent --longpress 67", check=False)
 
     if text:
+        # Prefer uiautomator2 RPC setText (exact, zero dropped chars, full Unicode/emoji)
+        # Note: setText replaces the field, so use it when clearing, typing Unicode, or typing multi-char queries cleanly
         needs_unicode = not text.isascii() or "\n" in text
-        if needs_unicode or clear:
-            # Prefer uiautomator2 RPC setText (supports full Unicode, emoji, symbols, newlines)
-            typed_ok = False
+        typed_ok = False
+        if needs_unicode or clear or len(text) > 3:
             try:
                 typed_ok = fc.set_text(text, {"focused": True})
                 if typed_ok:
@@ -272,27 +289,29 @@ def type_text(
             except AdbError:
                 typed_ok = False
 
-            if not typed_ok and needs_unicode:
-                # Fallback for Unicode/emoji: setClipboard + KEYCODE_PASTE (279)
-                try:
-                    fc.set_clipboard(text)
+        if not typed_ok and (needs_unicode or len(text) > 3):
+            # Clipboard paste avoids `adb shell input text` dropping characters on busy/hybrid apps
+            try:
+                if fc.set_clipboard(text):
                     fc.press_key_code(KEY_MAP["paste"])
                     typed_ok = True
                     method = "clipboard_paste"
-                except AdbError:
-                    typed_ok = False
+            except AdbError:
+                typed_ok = False
 
-            if not typed_ok:
-                escaped = _escape_android_input_text(text)
-                adb.shell(f"input text {escaped}")
-                method = "adb_input"
-        else:
+        if not typed_ok:
             escaped = _escape_android_input_text(text)
-            adb.shell(f"input text {escaped}")
+            did = get_active_display_id(adb._explicit_serial)
+            dflag = f"-d {did} " if (did and did > 0) else ""
+            adb.shell(f"input {dflag}text {escaped}")
             method = "adb_input"
 
     if enter:
-        fc.press_key_code(KEY_MAP["enter"])
+        did = get_active_display_id(adb._explicit_serial)
+        if did and did > 0:
+            adb.shell(f"input -d {did} keyevent {KEY_MAP['enter']}")
+        else:
+            fc.press_key_code(KEY_MAP["enter"])
 
     kb_hidden = False
     if hide_kb:
@@ -355,14 +374,19 @@ def swipe(
                 f"Invalid swipe spec {spec!r}. Use up|down|left|right or x1,y1,x2,y2."
             )
 
-    fc = ensure_fast_client(adb)
-    fc.swipe(x1, y1, x2, y2, duration_ms=duration_ms)
+    did = get_active_display_id(adb._explicit_serial)
+    if did and did > 0:
+        adb.shell(f"input -d {did} swipe {x1} {y1} {x2} {y2} {duration_ms}")
+    else:
+        fc = ensure_fast_client(adb)
+        fc.swipe(x1, y1, x2, y2, duration_ms=duration_ms)
     return {
         "action": "scroll" if scroll_semantics else "swipe",
         "spec": spec,
         "from": [x1, y1],
         "to": [x2, y2],
         "duration_ms": duration_ms,
+        "display_id": did or 0,
     }
 
 
@@ -384,15 +408,21 @@ def list_apps(
 
 
 def open_target(adb: AdbClient, target: str) -> dict[str, Any]:
-    """Open a URL, package/activity component, exact package, or fuzzy package query."""
+    """Open a URL, package/activity component, exact package, or fuzzy package query.
+
+    When headless mode is active (display_id > 0), launches directly onto the hidden virtual display.
+    """
     t = target.strip()
+    did = get_active_display_id(adb._explicit_serial)
+    dflag = f"--display {did} " if (did and did > 0) else ""
+
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", t):
-        out = adb.shell(f'am start -a android.intent.action.VIEW -d "{t}"')
-        return {"action": "open", "kind": "url", "target": t, "output": out.strip()}
+        out = adb.shell(f'am start {dflag}-a android.intent.action.VIEW -d "{t}"')
+        return {"action": "open", "kind": "url", "target": t, "display_id": did or 0, "output": out.strip()}
 
     if "/" in t and not t.startswith("/"):
-        out = adb.shell(f"am start -n {t}")
-        return {"action": "open", "kind": "component", "target": t, "output": out.strip()}
+        out = adb.shell(f"am start {dflag}-n {t}")
+        return {"action": "open", "kind": "component", "target": t, "display_id": did or 0, "output": out.strip()}
 
     # Check exact or fuzzy package match
     all_pkgs = list_apps(adb)
@@ -402,7 +432,6 @@ def open_target(adb: AdbClient, target: str) -> dict[str, Any]:
     else:
         tl = t.lower()
         matches = [p for p in all_pkgs if tl in p.lower()]
-        # Prefer exact suffix match like ".whatsapp" or ".settings"
         suffix = [p for p in matches if p.lower().endswith("." + tl) or p.lower().endswith(tl)]
         if len(suffix) == 1:
             pkg = suffix[0]
@@ -415,9 +444,19 @@ def open_target(adb: AdbClient, target: str) -> dict[str, Any]:
         else:
             raise AdbError(f"No installed package matching {target!r}. Run `agb apps --filter {target}`.")
 
+    if did and did > 0:
+        resolved = adb.shell(
+            f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}",
+            check=False,
+        )
+        comp = next((ln.strip() for ln in resolved.splitlines() if "/" in ln), "")
+        if not comp:
+            raise AdbError(f"Package {pkg} has no launchable activity for headless display {did}.")
+        out = adb.shell(f"am start --display {did} -n {comp}")
+        return {"action": "open", "kind": "app", "package": pkg, "component": comp, "display_id": did, "output": out.strip()}
+
     out = adb.shell(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", check=False)
     if "No activities found to run" in out:
-        # Fallback: resolve launchable activity
         resolved = adb.shell(
             f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}",
             check=False,
@@ -428,7 +467,7 @@ def open_target(adb: AdbClient, target: str) -> dict[str, Any]:
         else:
             raise AdbError(f"Package {pkg} has no launchable activity.")
 
-    return {"action": "open", "kind": "app", "package": pkg, "output": out.strip()}
+    return {"action": "open", "kind": "app", "package": pkg, "display_id": 0, "output": out.strip()}
 
 
 def close_app(adb: AdbClient, package: str) -> dict[str, Any]:

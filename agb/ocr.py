@@ -20,6 +20,28 @@ from .ocr_server import DEFAULT_OCR_PORT
 from .ui import UiElement, UiSnapshot, capture_snapshot, save_snapshot
 
 
+CAPTCHA_HINTS = (
+    "slide to complete the puzzle",
+    "verify you are human",
+    "i'm not a robot",
+    "security verification",
+    "captcha",
+    "press and hold",
+)
+
+
+def detect_captcha(snapshot: UiSnapshot | None) -> str | None:
+    """Return matching human-verification/CAPTCHA prompt text if present, else None."""
+    if snapshot is None:
+        return None
+    for e in snapshot.elements:
+        hay = f"{e.text} {e.content_desc}".lower()
+        for hint in CAPTCHA_HINTS:
+            if hint in hay:
+                return e.text or e.content_desc
+    return None
+
+
 def find_indra_ocr_binary() -> str | None:
     """Locate `indra-ocr` CLI executable via AGB_INDRA_OCR_PATH or PATH."""
     env_p = os.environ.get("AGB_INDRA_OCR_PATH")
@@ -363,6 +385,7 @@ def inspect_screen(
         return {
             "mode": "indra_ocr",
             "snapshot": ocr_snap,
+            "captcha": detect_captcha(ocr_snap),
             "fallback": None,
         }
     except AdbError as ocr_err:

@@ -29,6 +29,7 @@ from .actions import (
 )
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
+from .headless import headless_status, list_displays, start_headless, stop_headless
 from .ocr import inspect_screen
 from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
@@ -212,6 +213,9 @@ TOOLS: list[dict[str, Any]] = [
                 "logs_pkg": {"type": "string", "description": "Package filter for logs"},
                 "logs_level": {"type": "string", "description": "Min logcat level V|D|I|W|E|F (default W)"},
                 "logs_tail": {"type": "integer", "description": "Max log lines (default 40)"},
+                "headless_action": {"type": "string", "enum": ["start", "stop", "status", "displays"], "description": "Hidden virtual display control (apps run invisibly off main screen)"},
+                "headless_size": {"type": "string", "description": "Virtual display WxH for headless start (default 720x1544)"},
+                "headless_dpi": {"type": "integer", "description": "Virtual display DPI for headless start (default 320)"},
                 "notifications": {"type": "boolean", "description": "If true, list active Android notifications"},
                 "shell_cmd": {"type": "string", "description": "Run a raw adb shell command"},
                 "serial": {"type": "string"},
@@ -419,6 +423,21 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
             return {"content": content, "isError": False}
 
         if name == "agb_device":
+            if args.get("headless_action"):
+                hact = str(args["headless_action"]).lower()
+                if hact == "start":
+                    return _json_result(
+                        start_headless(
+                            adb,
+                            size=str(args.get("headless_size", "720x1544")),
+                            dpi=int(args.get("headless_dpi", 320)),
+                        )
+                    )
+                if hact == "stop":
+                    return _json_result(stop_headless(adb))
+                if hact == "displays":
+                    return _json_result({"displays": list_displays(adb)})
+                return _json_result(headless_status(adb))
             if args.get("doctor"):
                 return _json_result(run_doctor(serial=serial))
             if args.get("logs") or args.get("logs_pkg"):

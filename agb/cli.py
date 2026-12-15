@@ -17,6 +17,7 @@ from .actions import (
     get_app_logs,
     get_current_activity,
     get_device_state,
+    get_keep_awake_status,
     get_notifications,
     hide_keyboard,
     list_apps,
@@ -26,6 +27,7 @@ from .actions import (
     run_doctor,
     run_script,
     scroll_until,
+    set_keep_awake,
     swipe,
     tap,
     type_text,
@@ -34,11 +36,11 @@ from .actions import (
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
 from .fast import daemon_status, start_daemon, stop_daemon
-from .headless import headless_status, list_displays, start_headless, stop_headless
+from .headless import headless_status, list_displays, show_headless, start_headless, stop_headless
 from .mcp_server import serve_stdio
 from .ocr import inspect_screen, ping_ocr_server, stop_ocr_server
 from .popup import dismiss_popups
-from .ui import capture_snapshot, find_elements, load_snapshot
+from .ui import capture_snapshot, find_elements, load_latest_snapshot, load_snapshot
 from .wifi import wifi_connect, wifi_disconnect, wifi_enable, wifi_pair, wifi_status
 
 
@@ -241,6 +243,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run built-in stdio MCP (Model Context Protocol) server for AI clients")
 
+    p_ka = sub.add_parser(
+        "keep-awake",
+        aliases=["awake", "stayon", "antisleep"],
+        help="Prevent Android device from sleeping during automation (`on` | `off` | `status`)",
+    )
+    p_ka.add_argument(
+        "keep_awake_action",
+        nargs="?",
+        default="on",
+        choices=["on", "off", "status"],
+        help="on (default) | off | status",
+    )
+    p_ka.add_argument("--no-wake", action="store_true", help="Do not send WAKEUP keyevent when enabling")
+
     # Headless hidden virtual display
     p_hl = sub.add_parser(
         "headless",
@@ -249,9 +265,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     hl_sub = p_hl.add_subparsers(dest="headless_action", metavar="<action>")
 
-    p_hls = hl_sub.add_parser("start", help="Create hidden virtual display via scrcpy --new-display --no-window")
+    p_hls = hl_sub.add_parser("start", help="Create hidden virtual display via scrcpy --new-display")
     p_hls.add_argument("--size", default="720x1544", help="Virtual display WxH (default 720x1544)")
     p_hls.add_argument("--dpi", type=int, default=320, help="Virtual display DPI (default 320)")
+    p_hls.add_argument(
+        "--show",
+        "--window",
+        "--preview",
+        dest="show",
+        action="store_true",
+        help="Show the hidden virtual display live on your PC via a scrcpy window (phone screen stays untouched)",
+    )
+    p_hls.add_argument("--fps", type=int, default=0, help="Max FPS for scrcpy virtual display (default 30 with --show, 1 hidden)")
+    p_hls.add_argument(
+        "--keep-awake",
+        "--anti-sleep",
+        dest="keep_awake",
+        action="store_true",
+        help="Prevent phone from sleeping during headless session (auto-restores on `agb headless stop`)",
+    )
+
+    p_hlshow = hl_sub.add_parser(
+        "show",
+        aliases=["preview", "watch"],
+        help="Open a live scrcpy PC window for the headless virtual display (starts headless if inactive)",
+    )
+    p_hlshow.add_argument("--size", default="720x1544", help="Virtual display WxH if starting new (default 720x1544)")
+    p_hlshow.add_argument("--dpi", type=int, default=320, help="Virtual display DPI if starting new (default 320)")
+    p_hlshow.add_argument("--fps", type=int, default=30, help="Max FPS for scrcpy preview window (default 30)")
 
     hl_sub.add_parser("stop", help="Stop hidden virtual display and return to main display 0")
     hl_sub.add_parser("status", help="Show active hidden virtual display status")
@@ -354,6 +395,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if cmd == "mcp":
             return serve_stdio()
 
+        if cmd == "find" and args.cached:
+            snap = load_latest_snapshot(serial)
+            if snap is not None:
+                matches = find_elements(snap, args.query)
+                payload = {
+                    "ok": True,
+                    "query": args.query,
+                    "count": len(matches),
+                    "matches": [e.to_dict() for e in matches],
+                }
+                lines = [e.format_line() for e in matches] or [f"No elements matching {args.query!r}"]
+                _emit(payload, as_json=as_json, text="\n".join(lines))
+                return 0 if matches else 1
+
         if cmd == "do":
             step_results: list[dict[str, Any]] = []
             for idx, step_str in enumerate(args.steps, start=1):
@@ -415,6 +470,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             header = (
                 f"# snapshot serial={snap.serial} pkg={snap.package or '-'} elements={len(snap.elements)}"
+                + (
+                    f" truncated=true (total={snap.total_elements}, hint: use --tail for modals/bottom sheets)"
+                    if snap.truncated and not args.tail
+                    else ""
+                )
                 + (" webview_opaque=true (hint: use `agb inspect` for indra-ocr)" if snap.webview_opaque else "")
             )
             lines = [header, *(e.format_line() for e in snap.elements)]
@@ -448,12 +508,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 0
             fb = res["fallback"]
+            cap = res.get("captcha")
             text = (
-                f"# inspect mode=screenshot_fallback ocr_error={res.get('ocr_error', '')}\n"
-                f"saved={fb['path']} size={fb['width']}x{fb['height']} grid=on"
+                f"# inspect mode=screenshot_fallback ocr_error={res.get('ocr_error', '')}"
+                + (f" captcha_detected={cap!r} (human action required)" if cap else "")
+                + f"\nsaved={fb['path']} size={fb['width']}x{fb['height']} grid=on"
             )
             _emit(
-                {"ok": True, "mode": mode, "ocr_error": res.get("ocr_error", ""), "fallback": fb},
+                {"ok": True, "mode": mode, "captcha": cap, "ocr_error": res.get("ocr_error", ""), "fallback": fb},
                 as_json=as_json,
                 text=text,
             )
@@ -757,15 +819,47 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
                 return 0
 
+        if cmd in {"keep-awake", "awake", "stayon", "antisleep"}:
+            ka_act = args.keep_awake_action or "on"
+            if ka_act == "status":
+                res = get_keep_awake_status(adb)
+                text = (
+                    f"keep_awake={'on' if res['enabled'] else 'off'} "
+                    f"(setting={res['stay_on_setting']} wakefulness={res['wakefulness'] or '-'})"
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0
+            res = set_keep_awake(adb, enabled=(ka_act == "on"), wake=(not args.no_wake))
+            text = "keep-awake enabled (anti-sleep ON)" if res["enabled"] else "keep-awake disabled (normal sleep restored)"
+            _emit({"ok": True, **res}, as_json=as_json, text=text)
+            return 0
+
         if cmd in {"headless", "vd"}:
             hact = args.headless_action or "status"
             if hact == "start":
-                res = start_headless(adb, size=args.size, dpi=args.dpi)
+                res = start_headless(
+                    adb,
+                    size=args.size,
+                    dpi=args.dpi,
+                    show=args.show,
+                    max_fps=args.fps,
+                    keep_awake=args.keep_awake,
+                )
+                win_note = " window=on (live on PC)" if res.get("show") else " window=off (invisible)"
                 text = (
                     f"headless {res['status']} serial={res['serial']} "
-                    f"display_id={res['display_id']} size={res['size']} dpi={res['dpi']} (pid={res['pid']})\n"
-                    f"All subsequent `agb` commands now run invisibly on display {res['display_id']}. "
+                    f"display_id={res['display_id']} size={res.get('size', args.size)} dpi={res.get('dpi', args.dpi)} "
+                    f"pid={res['pid']}{win_note}\n"
+                    f"All subsequent `agb` commands now run on virtual display {res['display_id']} (phone main screen untouched). "
                     f"Run `agb headless stop` when finished."
+                )
+                _emit({"ok": True, **res}, as_json=as_json, text=text)
+                return 0
+            if hact in {"show", "preview", "watch"}:
+                res = show_headless(adb, size=args.size, dpi=args.dpi, max_fps=args.fps)
+                text = (
+                    f"headless {res['status']} on PC serial={res['serial']} "
+                    f"display_id={res['display_id']} viewer_pid={res.get('viewer_pid', res['pid'])}"
                 )
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
                 return 0
@@ -783,7 +877,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             res = headless_status(adb)
             text = (
-                f"headless active serial={res['serial']} display_id={res['display_id']} size={res['size']} pid={res['pid']}"
+                f"headless active serial={res['serial']} display_id={res['display_id']} size={res['size']} "
+                f"pid={res['pid']} window={'on' if res.get('window') else 'off'}"
                 if res["active"]
                 else f"headless inactive serial={res['serial']} (using main display 0)"
             )

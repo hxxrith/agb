@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -337,6 +338,28 @@ def run_indra_ocr(
         tmp_path.unlink(missing_ok=True)
 
 
+_CAPTCHA_ACTIVITY_RE = re.compile(
+    r"(captcha|verify|verification|antibot|anti_bot|challenge|arkose|turnstile|recaptcha)",
+    re.I,
+)
+
+
+def detect_captcha_from_activity(adb: AdbClient) -> str | None:
+    """Secondary CAPTCHA signal from focused Android window/activity name (helps when OCR misses cursive fonts)."""
+    try:
+        out = adb.shell(
+            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4",
+            timeout=4.0,
+            check=False,
+        )
+    except AdbError:
+        return None
+    if not isinstance(out, str) or not out:
+        return None
+    m = _CAPTCHA_ACTIVITY_RE.search(out)
+    return f"activity:{m.group(1)}" if m else None
+
+
 def inspect_screen(
     adb: AdbClient,
     *,
@@ -385,7 +408,7 @@ def inspect_screen(
         return {
             "mode": "indra_ocr",
             "snapshot": ocr_snap,
-            "captcha": detect_captcha(ocr_snap),
+            "captcha": detect_captcha(ocr_snap) or detect_captcha_from_activity(adb),
             "fallback": None,
         }
     except AdbError as ocr_err:
@@ -395,9 +418,11 @@ def inspect_screen(
             grid=True,
             max_width=fallback_max_width,
         )
+        cap = detect_captcha_from_activity(adb)
         return {
             "mode": "screenshot_fallback",
             "snapshot": snap,
+            "captcha": cap,
             "ocr_error": str(ocr_err),
             "fallback": shot,
         }

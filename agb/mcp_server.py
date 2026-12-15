@@ -14,6 +14,7 @@ from .actions import (
     close_app,
     get_app_logs,
     get_device_state,
+    get_keep_awake_status,
     get_notifications,
     hide_keyboard,
     list_apps,
@@ -22,6 +23,7 @@ from .actions import (
     press_key,
     run_doctor,
     scroll_until,
+    set_keep_awake,
     swipe,
     tap,
     type_text,
@@ -29,7 +31,7 @@ from .actions import (
 )
 from .adb import AdbClient, AdbError
 from .annotate import save_screenshot
-from .headless import headless_status, list_displays, start_headless, stop_headless
+from .headless import headless_status, list_displays, show_headless, start_headless, stop_headless
 from .ocr import inspect_screen
 from .popup import dismiss_popups
 from .ui import capture_snapshot, find_elements, load_snapshot
@@ -213,7 +215,10 @@ TOOLS: list[dict[str, Any]] = [
                 "logs_pkg": {"type": "string", "description": "Package filter for logs"},
                 "logs_level": {"type": "string", "description": "Min logcat level V|D|I|W|E|F (default W)"},
                 "logs_tail": {"type": "integer", "description": "Max log lines (default 40)"},
-                "headless_action": {"type": "string", "enum": ["start", "stop", "status", "displays"], "description": "Hidden virtual display control (apps run invisibly off main screen)"},
+                "headless_action": {"type": "string", "enum": ["start", "show", "stop", "status", "displays"], "description": "Hidden virtual display control (apps run off main phone screen; 'show' previews live on PC via scrcpy)"},
+                "headless_show": {"type": "boolean", "description": "If true on headless start, open a live scrcpy PC window for the virtual display"},
+                "headless_keep_awake": {"type": "boolean", "description": "If true on headless start, keep device awake until headless stop"},
+                "keep_awake": {"type": "string", "enum": ["on", "off", "status"], "description": "Toggle anti-sleep (svc power stayon true|false) or inspect status"},
                 "headless_size": {"type": "string", "description": "Virtual display WxH for headless start (default 720x1544)"},
                 "headless_dpi": {"type": "integer", "description": "Virtual display DPI for headless start (default 320)"},
                 "notifications": {"type": "boolean", "description": "If true, list active Android notifications"},
@@ -423,11 +428,26 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
             return {"content": content, "isError": False}
 
         if name == "agb_device":
+            if args.get("keep_awake"):
+                ka = str(args["keep_awake"]).lower()
+                if ka == "status":
+                    return _json_result(get_keep_awake_status(adb))
+                return _json_result(set_keep_awake(adb, enabled=(ka == "on")))
             if args.get("headless_action"):
                 hact = str(args["headless_action"]).lower()
                 if hact == "start":
                     return _json_result(
                         start_headless(
+                            adb,
+                            size=str(args.get("headless_size", "720x1544")),
+                            dpi=int(args.get("headless_dpi", 320)),
+                            show=bool(args.get("headless_show", False)),
+                            keep_awake=bool(args.get("headless_keep_awake", False)),
+                        )
+                    )
+                if hact in {"show", "preview", "watch"}:
+                    return _json_result(
+                        show_headless(
                             adb,
                             size=str(args.get("headless_size", "720x1544")),
                             dpi=int(args.get("headless_dpi", 320)),

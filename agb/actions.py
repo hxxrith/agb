@@ -12,7 +12,7 @@ from typing import Any
 from .adb import AdbClient, AdbError, find_adb_binary
 from .annotate import save_screenshot
 from .fast import daemon_status, ensure_fast_client, find_u2_apk
-from .headless import get_active_display_id, load_headless_meta
+from .headless import get_active_display_id, load_headless_meta, load_headless_meta
 from .ocr import find_indra_ocr_binary, find_indra_python, inspect_screen, ping_ocr_server
 from .popup import dismiss_popups
 from .ui import (
@@ -262,26 +262,30 @@ def type_text(
         time.sleep(0.25)
 
     fc = ensure_fast_client(adb)
+    did = get_active_display_id(adb._explicit_serial)
+    dflag = f"-d {did} " if (did and did > 0) else ""
     method = "adb_input"
 
     if clear:
         cleared = False
-        try:
-            cleared = fc.clear_text({"focused": True})
-        except AdbError:
-            cleared = False
+        if not (did and did > 0):
+            try:
+                cleared = fc.clear_text({"focused": True})
+            except AdbError:
+                cleared = False
         if not cleared:
-            adb.shell("input keyevent 123")
-            adb.shell("input keycombination 113 29", check=False)
-            adb.shell("input keyevent 67")
-            adb.shell("input keyevent --longpress 67", check=False)
+            adb.shell(f"input {dflag}keyevent 123")
+            adb.shell(f"input {dflag}keycombination 113 29", check=False)
+            adb.shell(f"input {dflag}keyevent 67")
+            adb.shell(f"input {dflag}keyevent --longpress 67", check=False)
 
     if text:
-        # Prefer uiautomator2 RPC setText (exact, zero dropped chars, full Unicode/emoji)
-        # Note: setText replaces the field, so use it when clearing, typing Unicode, or typing multi-char queries cleanly
+        # Prefer uiautomator2 RPC setText on main display (exact, zero dropped chars, full Unicode/emoji).
+        # On headless virtual displays (did > 0), route via shared clipboard + `input -d <did> keyevent PASTE`
+        # to avoid `input -d <did> text` dropping characters on busy/hybrid apps.
         needs_unicode = not text.isascii() or "\n" in text
         typed_ok = False
-        if needs_unicode or clear or len(text) > 3:
+        if not (did and did > 0) and (needs_unicode or clear or len(text) > 3):
             try:
                 typed_ok = fc.set_text(text, {"focused": True})
                 if typed_ok:
@@ -293,7 +297,10 @@ def type_text(
             # Clipboard paste avoids `adb shell input text` dropping characters on busy/hybrid apps
             try:
                 if fc.set_clipboard(text):
-                    fc.press_key_code(KEY_MAP["paste"])
+                    if did and did > 0:
+                        adb.shell(f"input -d {did} keyevent {KEY_MAP['paste']}")
+                    else:
+                        fc.press_key_code(KEY_MAP["paste"])
                     typed_ok = True
                     method = "clipboard_paste"
             except AdbError:
@@ -301,8 +308,6 @@ def type_text(
 
         if not typed_ok:
             escaped = _escape_android_input_text(text)
-            did = get_active_display_id(adb._explicit_serial)
-            dflag = f"-d {did} " if (did and did > 0) else ""
             adb.shell(f"input {dflag}text {escaped}")
             method = "adb_input"
 
@@ -329,6 +334,33 @@ def type_text(
     }
 
 
+_SCREEN_SIZE_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _get_screen_size(adb: AdbClient, did: int | None) -> tuple[int, int]:
+    """Resolve screen (w, h) using headless metadata or in-process cache to avoid redundant RPC round-trips."""
+    if did and did > 0:
+        meta = load_headless_meta(adb._explicit_serial)
+        size_str = str((meta or {}).get("size") or "")
+        m = re.match(r"^\s*(\d+)\s*x\s*(\d+)\s*$", size_str, re.I)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+
+    fc = ensure_fast_client(adb)
+    cache_key = f"{fc.serial or adb._explicit_serial or 'default'}:{did or 0}"
+    if cache_key in _SCREEN_SIZE_CACHE:
+        return _SCREEN_SIZE_CACHE[cache_key]
+
+    info = fc.device_info()
+    w = int(info.get("displayWidth", 0))
+    h = int(info.get("displayHeight", 0))
+    if w <= 0 or h <= 0:
+        w, h = adb.screen_size()
+    if w > 0 and h > 0:
+        _SCREEN_SIZE_CACHE[cache_key] = (w, h)
+    return w, h
+
+
 def swipe(
     adb: AdbClient,
     spec: str,
@@ -338,6 +370,7 @@ def swipe(
     scroll_semantics: bool = False,
 ) -> dict[str, Any]:
     """Swipe by direction (up/down/left/right) or raw x1,y1,x2,y2."""
+    did = get_active_display_id(adb._explicit_serial)
     m = SWIPE_COORD_RE.match(spec)
     if m:
         x1, y1, x2, y2 = (int(m.group(i)) for i in range(1, 5))
@@ -350,12 +383,7 @@ def swipe(
                 raise AdbError(f"Invalid scroll direction {spec!r}. Use: up, down, left, right.")
             direction = flip[direction]
 
-        fc = ensure_fast_client(adb)
-        info = fc.device_info()
-        w = int(info.get("displayWidth", 0))
-        h = int(info.get("displayHeight", 0))
-        if w <= 0 or h <= 0:
-            w, h = adb.screen_size()
+        w, h = _get_screen_size(adb, did)
         frac = max(0.1, min(0.9, distance))
         cx, cy = w // 2, int(h * 0.48) if scroll_semantics else h // 2
         dx = int(w * frac / 2)
@@ -374,7 +402,6 @@ def swipe(
                 f"Invalid swipe spec {spec!r}. Use up|down|left|right or x1,y1,x2,y2."
             )
 
-    did = get_active_display_id(adb._explicit_serial)
     if did and did > 0:
         adb.shell(f"input -d {did} swipe {x1} {y1} {x2} {y2} {duration_ms}")
     else:
@@ -893,3 +920,46 @@ def run_script(adb: AdbClient, script_path: str | Path) -> dict[str, Any]:
         results.append({"step": idx, **res})
 
     return {"script": label, "completed": len(results), "results": results}
+
+
+def set_keep_awake(adb: AdbClient, *, enabled: bool = True, wake: bool = True) -> dict[str, Any]:
+    """Enable or disable anti-sleep (`svc power stayon true|false`) so the device stays awake during tasks."""
+    if enabled:
+        adb.shell("svc power stayon true", check=False)
+        if wake:
+            adb.shell("input keyevent 224", check=False)
+            adb.shell("wm dismiss-keyguard", check=False)
+        return {"action": "keep_awake", "enabled": True, "woke": bool(wake)}
+    adb.shell("svc power stayon false", check=False)
+    return {"action": "keep_awake", "enabled": False, "woke": False}
+
+
+def get_keep_awake_status(adb: AdbClient) -> dict[str, Any]:
+    """Report current anti-sleep (`stay_on_while_plugged_in` / `mStayOn`) and wakefulness state."""
+    out = adb.shell(
+        "echo STAYON=$(settings get global stay_on_while_plugged_in);"
+        "dumpsys power | grep -E 'mWakefulness=|mStayOn=' | head -n 4",
+        check=False,
+    )
+    stay_setting = 0
+    wakefulness = ""
+    stay_active = False
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("STAYON="):
+            raw = s.split("=", 1)[1].strip()
+            if raw.isdigit():
+                stay_setting = int(raw)
+        elif "mWakefulness=" in s:
+            m = re.search(r"mWakefulness=(\w+)", s)
+            if m:
+                wakefulness = m.group(1)
+        elif "mStayOn=" in s:
+            stay_active = "mStayOn=true" in s
+    enabled = bool(stay_active or stay_setting > 0)
+    return {
+        "action": "keep_awake_status",
+        "enabled": enabled,
+        "stay_on_setting": stay_setting,
+        "wakefulness": wakefulness,
+    }

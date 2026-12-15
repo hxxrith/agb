@@ -155,6 +155,8 @@ class UiSnapshot:
     package: str
     elements: list[UiElement] = field(default_factory=list)
     webview_opaque: bool = False
+    truncated: bool = False
+    total_elements: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -162,18 +164,23 @@ class UiSnapshot:
             "timestamp": self.timestamp,
             "package": self.package,
             "count": len(self.elements),
+            "total_elements": self.total_elements or len(self.elements),
+            "truncated": self.truncated,
             "webview_opaque": self.webview_opaque,
             "elements": [e.to_dict() for e in self.elements],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "UiSnapshot":
+        els = [UiElement.from_dict(e) for e in data.get("elements", [])]
         return cls(
             serial=data.get("serial", ""),
             timestamp=float(data.get("timestamp", 0.0)),
             package=data.get("package", ""),
-            elements=[UiElement.from_dict(e) for e in data.get("elements", [])],
+            elements=els,
             webview_opaque=bool(data.get("webview_opaque", False)),
+            truncated=bool(data.get("truncated", False)),
+            total_elements=int(data.get("total_elements", len(els))),
         )
 
     def by_ref(self, ref: str) -> UiElement | None:
@@ -212,6 +219,27 @@ def load_snapshot(serial: str) -> UiSnapshot | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        return UiSnapshot.from_dict(data)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def load_latest_snapshot(serial: str | None = None) -> UiSnapshot | None:
+    """Load cached snapshot for `serial`, or the most recently modified cached snapshot without invoking adb."""
+    if serial:
+        return load_snapshot(serial)
+    cands = [
+        p
+        for p in _cache_dir().glob("*.json")
+        if not p.name.endswith(".headless.json")
+        and not p.name.endswith(".daemon.json")
+        and not p.name.endswith(".tmp")
+    ]
+    if not cands:
+        return None
+    newest = max(cands, key=lambda p: p.stat().st_mtime)
+    try:
+        data = json.loads(newest.read_text(encoding="utf-8"))
         return UiSnapshot.from_dict(data)
     except (OSError, ValueError, KeyError):
         return None
@@ -372,11 +400,11 @@ def parse_ui_xml(
                 password=password,
             )
         )
-        if not tail and max_elements > 0 and len(elements) >= max_elements:
-            break
-
-    if tail and max_elements > 0 and len(elements) > max_elements:
-        elements = elements[-max_elements:]
+    total_elements = len(elements)
+    truncated = False
+    if max_elements > 0 and len(elements) > max_elements:
+        truncated = True
+        elements = elements[-max_elements:] if tail else elements[:max_elements]
 
     dominant_pkg = max(pkg_counts.items(), key=lambda kv: kv[1])[0] if pkg_counts else ""
     # Detect opaque WebView/browser pages where UIAutomator only sees outer chrome (<20 elements)
@@ -391,7 +419,7 @@ def parse_ui_xml(
         or "web_view" in (n.attrib.get("resource-id") or "").lower()
         for n in all_nodes
     )
-    webview_opaque = (is_browser_pkg or has_webview_node) and len(elements) <= 20
+    webview_opaque = (is_browser_pkg or has_webview_node) and total_elements <= 20
 
     return UiSnapshot(
         serial=serial,
@@ -399,6 +427,8 @@ def parse_ui_xml(
         package=dominant_pkg,
         elements=elements,
         webview_opaque=webview_opaque,
+        truncated=truncated,
+        total_elements=total_elements,
     )
 
 

@@ -177,8 +177,15 @@ def get_active_display_id(serial: str | None = None) -> int | None:
         return None
     pid = int(meta.get("pid", 0) or 0)
     did = int(meta.get("display_id", 0) or 0)
-    if did > 0 and (pid == 0 or _pid_alive(pid)):
-        return did
+    if did > 0:
+        if pid == 0 or _pid_alive(pid):
+            return did
+        raise AdbError(
+            f"Headless virtual display (display_id={did}, pid={pid}) exited unexpectedly — "
+            "refusing to fall back to main phone screen (display 0). "
+            "Run `agb headless start` to restart headless mode or `agb headless stop` to return to display 0.",
+            exit_code=2,
+        )
     return None
 
 
@@ -187,14 +194,21 @@ def start_headless(
     *,
     size: str = DEFAULT_VIRTUAL_SIZE,
     dpi: int = DEFAULT_VIRTUAL_DPI,
+    show: bool = False,
+    max_fps: int = 0,
+    keep_awake: bool = False,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
-    """Create a hidden virtual display via scrcpy --new-display --no-window and persist its display_id."""
+    """Create a hidden virtual display via scrcpy --new-display (optionally with a live PC preview window)."""
     serial = adb.resolve_serial()
     existing = load_headless_meta(serial)
     if existing and _pid_alive(int(existing.get("pid", 0) or 0)):
         cur_displays = list_displays(adb)
         if any(d["display_id"] == int(existing.get("display_id", -1)) for d in cur_displays):
+            if show and not existing.get("show"):
+                vpid = int(existing.get("viewer_pid", 0) or 0)
+                if not (vpid > 0 and _pid_alive(vpid)):
+                    return show_headless(adb, max_fps=(max_fps or 30))
             return {
                 "action": "headless_start",
                 "status": "already_running",
@@ -203,13 +217,17 @@ def start_headless(
                 "pid": int(existing["pid"]),
                 "size": existing.get("size", size),
                 "dpi": int(existing.get("dpi", dpi)),
+                "show": bool(existing.get("show", False) or _pid_alive(int(existing.get("viewer_pid", 0) or 0))),
             }
 
     scrcpy_bin = find_scrcpy_binary()
     before_ids = {d["display_id"] for d in list_displays(adb)}
 
+    # Always own the virtual display with a detached background --no-window process so that
+    # closing a PC preview window never kills the headless display or falls back to display 0.
     spec = f"{size}/{dpi}" if size else f"/{dpi}"
     null_sink = "NUL" if os.name == "nt" else "/dev/null"
+    owner_fps = 1
     cmd = [
         scrcpy_bin,
         "-s",
@@ -217,7 +235,7 @@ def start_headless(
         f"--new-display={spec}",
         "--no-window",
         "--no-audio",
-        "--max-fps=1",
+        f"--max-fps={owner_fps}",
         f"--record={null_sink}",
         "--record-format=mkv",
     ]
@@ -234,7 +252,7 @@ def start_headless(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=creationflags,
-        close_fds=(os.name != "nt"),
+        close_fds=True,
     )
 
     new_display: dict[str, Any] | None = None
@@ -262,26 +280,106 @@ def start_headless(
             f"Timed out after {timeout:.0f}s waiting for hidden virtual display to appear (requires Android 10+)."
         )
 
-    meta = {
+    if keep_awake:
+        adb.shell("svc power stayon true", check=False)
+        adb.shell("input keyevent 224", check=False)
+
+    meta: dict[str, Any] = {
         "serial": serial,
         "display_id": int(new_display["display_id"]),
         "pid": proc.pid,
         "size": size,
         "dpi": dpi,
+        "show": False,
+        "keep_awake": bool(keep_awake),
         "started_at": time.time(),
     }
     _headless_meta_path(serial).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    if show:
+        view_res = show_headless(adb, size=size, dpi=dpi, max_fps=(max_fps or 30))
+        meta["viewer_pid"] = view_res.get("viewer_pid")
+        meta["show"] = True
+        return {"action": "headless_start", "status": "started", **meta}
+
     return {"action": "headless_start", "status": "started", **meta}
 
 
+def show_headless(
+    adb: AdbClient,
+    *,
+    size: str = DEFAULT_VIRTUAL_SIZE,
+    dpi: int = DEFAULT_VIRTUAL_DPI,
+    max_fps: int = 30,
+) -> dict[str, Any]:
+    """Open a live scrcpy PC window showing the active headless virtual display (starts headless if inactive)."""
+    serial = adb.resolve_serial()
+    meta = load_headless_meta(serial)
+    if not meta or not _pid_alive(int(meta.get("pid", 0) or 0)):
+        return start_headless(adb, size=size, dpi=dpi, show=True, max_fps=max_fps)
+
+    did = int(meta.get("display_id", 0) or 0)
+    if did <= 0:
+        return start_headless(adb, size=size, dpi=dpi, show=True, max_fps=max_fps)
+
+    vpid = int(meta.get("viewer_pid", 0) or 0)
+    if meta.get("show") or (vpid > 0 and _pid_alive(vpid)):
+        return {
+            "action": "headless_show",
+            "status": "already_showing",
+            "serial": serial,
+            "display_id": did,
+            "pid": int(meta["pid"]),
+            "viewer_pid": vpid if vpid > 0 else int(meta["pid"]),
+            "show": True,
+        }
+
+    scrcpy_bin = find_scrcpy_binary()
+    fps = int(max_fps) if max_fps > 0 else 30
+    cmd = [
+        scrcpy_bin,
+        "-s",
+        serial,
+        f"--display-id={did}",
+        "--no-audio",
+        f"--max-fps={fps}",
+        f"--window-title=agb headless display {did} ({serial})",
+    ]
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    meta["viewer_pid"] = proc.pid
+    _headless_meta_path(serial).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return {
+        "action": "headless_show",
+        "status": "showing",
+        "serial": serial,
+        "display_id": did,
+        "pid": int(meta["pid"]),
+        "viewer_pid": proc.pid,
+        "show": True,
+    }
+
+
 def stop_headless(adb: AdbClient) -> dict[str, Any]:
-    """Stop the hidden virtual display and return agb to normal display 0."""
+    """Stop the hidden virtual display (and any PC preview window) and return agb to normal display 0."""
     serial = adb.resolve_serial()
     meta = load_headless_meta(serial)
     pid = int(meta.get("pid", 0) or 0) if meta else 0
+    vpid = int(meta.get("viewer_pid", 0) or 0) if meta else 0
     did = int(meta.get("display_id", 0) or 0) if meta else 0
+    if vpid > 0:
+        _kill_pid(vpid)
     if pid > 0:
         _kill_pid(pid)
+    if meta and meta.get("keep_awake"):
+        adb.shell("svc power stayon false", check=False)
     p = _headless_meta_path(serial)
     if p.is_file():
         p.unlink(missing_ok=True)
@@ -293,16 +391,21 @@ def headless_status(adb: AdbClient) -> dict[str, Any]:
     serial = adb.resolve_serial()
     meta = load_headless_meta(serial)
     if not meta:
-        return {"action": "headless_status", "serial": serial, "active": False, "display_id": 0, "pid": None}
+        return {"action": "headless_status", "serial": serial, "active": False, "display_id": 0, "pid": None, "window": False}
     pid = int(meta.get("pid", 0) or 0)
+    vpid = int(meta.get("viewer_pid", 0) or 0)
     did = int(meta.get("display_id", 0) or 0)
     alive = _pid_alive(pid) if pid > 0 else False
+    viewer_alive = _pid_alive(vpid) if vpid > 0 else False
+    has_window = bool(alive and (meta.get("show") or viewer_alive))
     return {
         "action": "headless_status",
         "serial": serial,
         "active": bool(alive and did > 0),
         "display_id": did if alive else 0,
         "pid": pid if alive else None,
+        "viewer_pid": vpid if viewer_alive else None,
+        "window": has_window,
         "size": meta.get("size"),
         "dpi": meta.get("dpi"),
     }

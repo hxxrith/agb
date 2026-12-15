@@ -2,6 +2,21 @@
 
 All notable changes to `agb` (Agent Bridge) are documented in this file.
 
+## [0.11.0] - 2026-12-15
+### Added
+- Live PC preview window for headless virtual display (`agb headless start --show/--window/--preview`, `agb headless show|preview|watch`, and MCP `agb_device` `headless_show` / `headless_action="show"`).
+- Anti-sleep control (`agb keep-awake on|off|status`, aliases `awake`/`stayon`/`antisleep`, `agb headless start --keep-awake/--anti-sleep` with automatic restore on `agb headless stop`, and MCP `agb_device` support).
+- Secondary CAPTCHA detection (`detect_captcha_from_activity`) from focused Android window/activity names when OCR misses cursive/stylized verification fonts.
+- `truncated=true (total=N, hint: use --tail for modals/bottom sheets)` indicator in `agb snapshot` headers and JSON.
+
+### Fixed
+- Decoupled headless virtual display owner (`--no-window`) from PC preview window (`--display-id`) and added strict fail-safe so `agb` refuses to silently fall back to main display `0` if a headless session exits unexpectedly.
+- Fixed Windows `scrcpy` subprocess pipe inheritance hang (`close_fds=True`) when `agb headless start` is called with `capture_output=True`.
+- Fixed `u2.apk` `dumpWindowHierarchy` in headless mode (2-param RPC call + XML filtering by `display-id` attribute).
+- Fixed `FastClient.set_clipboard` treating JSON-RPC `null`/`None` void return as failure and routed headless multi-char typing through clipboard paste (`input -d <did> keyevent 279`).
+- Increased wireless ADB daemon startup timeout from 8s to 14s.
+- Optimized `agb find --cached` (~2× faster, skips `adb devices` lookup) and cached screen dimensions for `swipe`/`scroll` (~30% faster).
+
 ## [0.10.0] - 2026-12-15
 ### Added
 - Headless mode (`agb headless start|stop|status|displays`, alias `vd`) via hidden Android virtual display (`scrcpy --new-display --no-window`) and global `-d`/`--display`/`AGB_DISPLAY` routing across UI snapshots, taps, typing, scrolling, screenshots, and `agb_device` MCP tool.

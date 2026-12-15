@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/hxxrith/agb/actions/workflows/ci.yml/badge.svg)](https://github.com/hxxrith/agb/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: 0.10.0](https://img.shields.io/badge/Version-0.10.0-green.svg)](https://github.com/hxxrith/agb/releases)
+[![Version: 0.11.0](https://img.shields.io/badge/Version-0.11.0-green.svg)](https://github.com/hxxrith/agb/releases)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%20(ADB)-brightgreen.svg)](https://developer.android.com/tools/adb)
 
-<h1 align="center">agb — Agent Bridge v0.10.0</h1>
+<h1 align="center">agb — Agent Bridge v0.11.0</h1>
 
 <h4 align="center"><b>
 A fast, adb-like shell CLI purpose-built for AI coding agents to inspect and control Android apps.

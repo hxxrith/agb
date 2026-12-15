@@ -135,14 +135,29 @@ class FastClient:
     def dump_hierarchy(
         self, *, compressed: bool = False, max_depth: int = 50, display_id: int | None = None
     ) -> str:
-        params: list[Any] = (
-            [compressed, int(max_depth), False, int(display_id)]
-            if display_id and display_id > 0
-            else [compressed, int(max_depth)]
-        )
-        res = self.rpc("dumpWindowHierarchy", params, timeout=12.0)
+        res = self.rpc("dumpWindowHierarchy", [compressed, int(max_depth)], timeout=12.0)
         if not isinstance(res, str) or "<hierarchy" not in res:
             raise AdbError("Fast daemon dumpWindowHierarchy returned empty/invalid XML")
+        if display_id is not None and display_id > 0:
+            try:
+                import xml.etree.ElementTree as ET
+
+                xml_start = res.find("<?xml")
+                if xml_start == -1:
+                    xml_start = res.find("<hierarchy")
+                root = ET.fromstring(res[xml_start:].strip())
+                target = str(int(display_id))
+                matching = [
+                    child for child in list(root)
+                    if child.attrib.get("display-id") == target
+                ]
+                if matching:
+                    for child in list(root):
+                        if child not in matching:
+                            root.remove(child)
+                    return ET.tostring(root, encoding="unicode")
+            except Exception:
+                pass
         return res
 
     def click(self, x: int, y: int) -> bool:
@@ -169,7 +184,9 @@ class FastClient:
         return "" if res is None else str(res)
 
     def set_clipboard(self, text: str, label: str = "agb") -> bool:
-        return bool(self.rpc("setClipboard", [label, text], timeout=4.0))
+        res = self.rpc("setClipboard", [label, text], timeout=4.0)
+        # u2.apk `setClipboard` is a void method (returns JSON-RPC null/None on success)
+        return res is None or bool(res)
 
     def screenshot_bytes(self) -> bytes:
         res = self.rpc("takeScreenshot", [1, 100], timeout=10.0)
@@ -272,8 +289,9 @@ def start_daemon(
     if fwd.returncode != 0:
         raise AdbError(f"adb forward failed: {fwd.stderr or fwd.stdout}")
 
-    # Wait for /ping -> pong
-    deadline = time.monotonic() + 8.0
+    # Wait for /ping -> pong (allow slightly longer startup on wireless ADB)
+    startup_timeout = 14.0 if ":" in serial else 8.0
+    deadline = time.monotonic() + startup_timeout
     ping_ms = 0.0
     while time.monotonic() < deadline:
         ok, ping_ms = client.ping(timeout=0.6)
@@ -297,7 +315,7 @@ def start_daemon(
         time.sleep(0.25)
 
     log_tail = adb.shell(f"tail -n 20 {REMOTE_U2_LOG} 2>/dev/null || true", check=False).strip()
-    raise AdbError(f"Fast daemon failed to start within 8s. Device log:\n{log_tail}")
+    raise AdbError(f"Fast daemon failed to start within {startup_timeout:.0f}s. Device log:\n{log_tail}")
 
 
 def _save_daemon_meta(serial: str, local_port: int, device_port: int) -> None:

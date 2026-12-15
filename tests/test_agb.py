@@ -57,6 +57,16 @@ SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 """
 
 
+@pytest.fixture(autouse=True)
+def _isolate_agb_cache(monkeypatch, tmp_path):
+    """Prevent active live headless/snapshot cache in ~/.agb/cache from leaking into unit tests."""
+    from agb import actions as _actions
+
+    _actions._SCREEN_SIZE_CACHE.clear()
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path / "agb_cache"))
+    monkeypatch.delenv("AGB_DISPLAY", raising=False)
+
+
 def test_parse_devices_output():
     raw = """List of devices attached
 ZH95Z9VGIVBIVOMR       device product:1904 model:vivo_1904 device:1904 transport_id:97
@@ -193,7 +203,7 @@ def test_cli_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert "agb 0.10.0" in capsys.readouterr().out
+    assert "agb 0.11.0" in capsys.readouterr().out
 
 
 def test_popup_detect_shopee_banner():
@@ -498,7 +508,7 @@ def test_mcp_initialize_and_tools_list():
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
     )
     assert init_resp["result"]["serverInfo"]["name"] == "agb"
-    assert init_resp["result"]["serverInfo"]["version"] == "0.10.0"
+    assert init_resp["result"]["serverInfo"]["version"] == "0.11.0"
 
     # Notification returns None
     assert handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
@@ -685,3 +695,237 @@ def test_headless_display_routing_for_tap_and_open(monkeypatch):
     assert res_open["display_id"] == 2
     assert res_open["component"] == "com.whatsapp/.Main"
     assert fake_adb.shell.call_args_list[-1][0][0] == "am start --display 2 -n com.whatsapp/.Main"
+
+
+def test_headless_start_with_pc_window_and_show_attach(monkeypatch, tmp_path):
+    from agb import headless as hl
+
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(hl, "find_scrcpy_binary", lambda: "scrcpy")
+
+    launched: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def poll(self):
+            return None
+
+    pids = iter([1001, 2002])
+
+    def fake_popen(cmd, **kwargs):
+        launched.append(cmd)
+        return _FakeProc(next(pids))
+
+    monkeypatch.setattr(hl.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(hl, "_pid_alive", lambda pid: pid in (1001, 2002))
+    killed: list[int] = []
+    monkeypatch.setattr(hl, "_kill_pid", lambda pid: killed.append(pid))
+
+    fake_adb = MagicMock()
+    fake_adb.resolve_serial.return_value = "DEV_SHOW"
+
+    # 1. Start hidden first, then attach PC preview via show_headless
+    calls = {"n": 0}
+
+    def fake_list_displays(_adb):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [{"display_id": 0, "name": "Built-in", "width": 720, "height": 1544, "dpi": 320, "virtual": False}]
+        return [
+            {"display_id": 0, "name": "Built-in", "width": 720, "height": 1544, "dpi": 320, "virtual": False},
+            {"display_id": 1, "name": "scrcpy", "width": 720, "height": 1544, "dpi": 320, "virtual": True},
+        ]
+
+    monkeypatch.setattr(hl, "list_displays", fake_list_displays)
+
+    res = hl.start_headless(fake_adb, show=False)
+    assert res["status"] == "started"
+    assert res["show"] is False
+    assert "--no-window" in launched[0]
+    assert "--max-fps=1" in launched[0]
+
+    # Attach live PC preview window to existing display_id=1
+    res_show = hl.show_headless(fake_adb, max_fps=30)
+    assert res_show["status"] == "showing"
+    assert res_show["viewer_pid"] == 2002
+    assert "--display-id=1" in launched[1]
+    assert "--no-window" not in launched[1]
+    assert "--max-fps=30" in launched[1]
+
+    st = hl.headless_status(fake_adb)
+    assert st["active"] is True
+    assert st["window"] is True
+    assert st["viewer_pid"] == 2002
+
+    hl.stop_headless(fake_adb)
+    assert killed == [2002, 1001]
+
+
+def test_headless_start_show_true_decouples_owner_and_viewer(monkeypatch, tmp_path):
+    from agb import headless as hl
+
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(hl, "find_scrcpy_binary", lambda: "scrcpy")
+
+    launched: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def poll(self):
+            return None
+
+    pids = iter([3003, 4004])
+    monkeypatch.setattr(hl.subprocess, "Popen", lambda cmd, **kw: (launched.append(cmd) or _FakeProc(next(pids))))
+    monkeypatch.setattr(hl, "_pid_alive", lambda pid: pid in (3003, 4004))
+
+    calls = {"n": 0}
+
+    def fake_list_displays(_adb):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [{"display_id": 0, "name": "Built-in", "width": 720, "height": 1544, "dpi": 320, "virtual": False}]
+        return [
+            {"display_id": 0, "name": "Built-in", "width": 720, "height": 1544, "dpi": 320, "virtual": False},
+            {"display_id": 2, "name": "scrcpy", "width": 720, "height": 1544, "dpi": 320, "virtual": True},
+        ]
+
+    monkeypatch.setattr(hl, "list_displays", fake_list_displays)
+
+    fake_adb = MagicMock()
+    fake_adb.resolve_serial.return_value = "DEV_WIN"
+
+    res = hl.start_headless(fake_adb, show=True)
+    assert res["status"] == "started"
+    assert res["show"] is True
+    assert res["display_id"] == 2
+    assert res["pid"] == 3003
+    assert res["viewer_pid"] == 4004
+    # Owner is detached --no-window so closing PC viewer never kills the virtual display
+    assert "--new-display=720x1544/320" in launched[0]
+    assert "--no-window" in launched[0]
+    # Viewer attaches separately to display 2 with a live window
+    assert "--display-id=2" in launched[1]
+    assert "--no-window" not in launched[1]
+    assert "--max-fps=30" in launched[1]
+    assert any(a.startswith("--window-title=") for a in launched[1])
+
+
+def test_headless_dead_pid_refuses_fallback_to_display_0(monkeypatch, tmp_path):
+    from agb import headless as hl
+
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    meta_path = tmp_path / "DEV_DEAD.headless.json"
+    meta_path.write_text(json.dumps({"serial": "DEV_DEAD", "display_id": 3, "pid": 99999}), encoding="utf-8")
+    monkeypatch.setattr(hl, "_pid_alive", lambda pid: False)
+
+    with pytest.raises(AdbError, match="refusing to fall back to main phone screen"):
+        hl.get_active_display_id("DEV_DEAD")
+
+
+def test_fast_dump_hierarchy_filters_by_display_id():
+    from agb.fast import FastClient
+
+    fc = FastClient("DEV1", 19999)
+    multi_xml = (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+        "<hierarchy rotation='0'>"
+        "<node index='0' package='com.android.launcher' text='Home' bounds='[0,0][720,1544]' display-id='0'/>"
+        "<node index='1' package='com.whatsapp' text='Chats' bounds='[0,0][720,1544]' display-id='2'/>"
+        "</hierarchy>"
+    )
+    called_params = []
+    fc.rpc = lambda method, params=None, timeout=10.0: (called_params.append(params) or multi_xml)
+
+    filtered = fc.dump_hierarchy(display_id=2)
+    assert called_params == [[False, 50]]
+    assert "com.whatsapp" in filtered
+    assert "com.android.launcher" not in filtered
+
+
+def test_headless_type_uses_clipboard_paste_on_virtual_display(monkeypatch):
+    monkeypatch.setenv("AGB_DISPLAY", "3")
+    fake_adb = MagicMock()
+    fake_adb._explicit_serial = "192.168.117.124:5555"
+    fake_fc = MagicMock(serial="192.168.117.124:5555")
+    fake_fc.set_clipboard.return_value = True
+    monkeypatch.setattr("agb.actions.ensure_fast_client", lambda adb: fake_fc)
+
+    res = type_text(fake_adb, "nike official")
+    assert res["method"] == "clipboard_paste"
+    fake_fc.set_clipboard.assert_called_once_with("nike official")
+    fake_adb.shell.assert_called_with("input -d 3 keyevent 279")
+
+
+def test_detect_captcha_from_activity_and_truncated_snapshot():
+    from agb.ocr import detect_captcha_from_activity
+
+    fake_adb = MagicMock()
+    fake_adb.shell.return_value = "mCurrentFocus=Window{abc u0 com.shopee.my/com.shopee.app.ui.webview.VerificationActivity}"
+    assert detect_captcha_from_activity(fake_adb) == "activity:Verification"
+
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV1", max_elements=2, tail=False)
+    assert snap.truncated is True
+    assert snap.total_elements > 2
+    assert len(snap.elements) == 2
+
+
+def test_find_cached_skips_adb_lookup(monkeypatch, tmp_path, capsys):
+    snap = parse_ui_xml(SAMPLE_XML, serial="DEV_CACHED")
+    save_snapshot(snap)
+    monkeypatch.setattr(
+        "agb.adb.find_adb_binary",
+        lambda: (_ for _ in ()).throw(AdbError("adb should not be invoked for --cached")),
+    )
+    rc = main(["find", "Wi-Fi", "--cached"])
+    assert rc == 0
+    assert "Wi-Fi" in capsys.readouterr().out
+
+
+def test_swipe_uses_headless_meta_size_without_rpc(monkeypatch, tmp_path):
+    from agb import headless as hl
+
+    meta_path = tmp_path / "agb_cache" / "DEV_HL.headless.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
+        json.dumps({"serial": "DEV_HL", "display_id": 5, "pid": 5555, "size": "720x1544", "dpi": 320}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hl, "_pid_alive", lambda pid: pid == 5555)
+    monkeypatch.setattr(
+        "agb.actions.ensure_fast_client",
+        lambda adb: (_ for _ in ()).throw(AssertionError("should not call RPC for headless swipe size")),
+    )
+
+    fake_adb = MagicMock()
+    fake_adb._explicit_serial = "DEV_HL"
+    res = swipe(fake_adb, "down", scroll_semantics=True)
+    assert res["display_id"] == 5
+    fake_adb.shell.assert_called_once()
+    assert fake_adb.shell.call_args[0][0].startswith("input -d 5 swipe 360 ")
+
+
+def test_keep_awake_on_off_and_status():
+    from agb.actions import get_keep_awake_status, set_keep_awake
+
+    fake_adb = MagicMock()
+    r_on = set_keep_awake(fake_adb, enabled=True, wake=True)
+    assert r_on["enabled"] is True
+    cmds = [c[0][0] for c in fake_adb.shell.call_args_list]
+    assert "svc power stayon true" in cmds
+    assert "input keyevent 224" in cmds
+
+    fake_adb.reset_mock()
+    r_off = set_keep_awake(fake_adb, enabled=False)
+    assert r_off["enabled"] is False
+    fake_adb.shell.assert_called_once_with("svc power stayon false", check=False)
+
+    fake_adb.reset_mock()
+    fake_adb.shell.return_value = "STAYON=7\n  mWakefulness=Awake\n  mStayOn=true\n"
+    st = get_keep_awake_status(fake_adb)
+    assert st["enabled"] is True
+    assert st["stay_on_setting"] == 7
+    assert st["wakefulness"] == "Awake"

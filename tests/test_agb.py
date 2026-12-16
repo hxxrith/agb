@@ -929,3 +929,101 @@ def test_keep_awake_on_off_and_status():
     assert st["enabled"] is True
     assert st["stay_on_setting"] == 7
     assert st["wakefulness"] == "Awake"
+
+
+def test_fast_client_adb_socket_tunnel():
+    import re
+    import socket
+    import threading
+    from agb.fast import FastClient
+
+    seen_cmds = []
+
+    def _recv_exact(conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    adb_port = srv.getsockname()[1]
+    srv.listen(4)
+
+    def _serve():
+        for _ in range(2):
+            conn, _ = srv.accept()
+            try:
+                for _ in range(2):
+                    hdr = _recv_exact(conn, 4)
+                    length = int(hdr.decode("ascii"), 16)
+                    cmd = _recv_exact(conn, length).decode("utf-8")
+                    seen_cmds.append(cmd)
+                    conn.sendall(b"OKAY")
+                req = bytearray()
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    req.extend(chunk)
+                head, _, rest = bytes(req).partition(b"\r\n\r\n")
+                m = re.search(rb"Content-Length:\s*(\d+)", head, re.IGNORECASE)
+                if m:
+                    need = int(m.group(1)) - len(rest)
+                    if need > 0:
+                        _recv_exact(conn, need)
+                if head.startswith(b"GET /ping"):
+                    body = b"pong"
+                else:
+                    body = b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                conn.sendall(resp)
+            finally:
+                conn.close()
+        srv.close()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    fc = FastClient(serial="TESTSER123", device_port=9008, transport="adb", adb_host="127.0.0.1", adb_port=adb_port)
+    ok, ms = fc.ping(timeout=2.0)
+    assert ok is True
+    assert ms >= 0.0
+    res = fc.rpc("deviceInfo", [], timeout=2.0)
+    assert res == {"ok": True}
+    t.join(timeout=3.0)
+    assert seen_cmds == [
+        "host:transport:TESTSER123",
+        "tcp:9008",
+        "host:transport:TESTSER123",
+        "tcp:9008",
+    ]
+
+
+def test_start_daemon_opens_no_tcp_forward_port(monkeypatch, tmp_path):
+    from agb import fast
+
+    monkeypatch.setenv("AGB_CACHE_DIR", str(tmp_path))
+    raw_calls = []
+
+    fake_adb = MagicMock()
+    fake_adb.resolve_serial.return_value = "SERIAL_NO_PORT"
+    fake_adb.raw.side_effect = lambda args, timeout=10.0: (
+        raw_calls.append(list(args)) or MagicMock(returncode=0, stdout="", stderr="")
+    )
+    monkeypatch.setattr(fast.FastClient, "ping", lambda self, timeout=0.5: (True, 1.5))
+
+    res = fast.start_daemon(fake_adb)
+    assert res["status"] == "already_running"
+    assert res["transport"] == "adb"
+    assert res["local_port"] is None
+    assert not any(c[:1] == ["forward"] and "--remove" not in c for c in raw_calls)
+    assert any(c[:2] == ["forward", "--remove"] for c in raw_calls)

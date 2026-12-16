@@ -659,11 +659,16 @@ def run_doctor(serial: str | None = None) -> dict[str, Any]:
                 try:
                     dst = daemon_status(adb)
                     if dst["running"]:
+                        endpoint = (
+                            f"adb-tunnel -> device:{dst.get('device_port', 9008)}"
+                            if not dst.get("local_port")
+                            else f"127.0.0.1:{dst['local_port']}"
+                        )
                         checks.append(
                             {
                                 "name": "rpc_daemon",
                                 "status": "ok",
-                                "detail": f"127.0.0.1:{dst['local_port']} (ping={dst['ping_ms']}ms)",
+                                "detail": f"{endpoint} (ping={dst['ping_ms']}ms)",
                             }
                         )
                     else:

@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -16,8 +17,74 @@ from .adb import AdbClient, AdbError
 
 DEFAULT_DEVICE_PORT = 9008
 DEFAULT_LOCAL_PORT_BASE = 19008
+DEFAULT_ADB_HOST = "127.0.0.1"
+DEFAULT_ADB_PORT = 5037
 REMOTE_U2_PATH = "/data/local/tmp/u2.apk"
 REMOTE_U2_LOG = "/data/local/tmp/agb_u2.log"
+
+
+def _adb_server_addr() -> tuple[str, int]:
+    host = os.environ.get("ANDROID_ADB_SERVER_HOST") or DEFAULT_ADB_HOST
+    try:
+        port = int(os.environ.get("ANDROID_ADB_SERVER_PORT") or DEFAULT_ADB_PORT)
+    except ValueError:
+        port = DEFAULT_ADB_PORT
+    return host, port
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("ADB server closed connection unexpectedly")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _adb_send_command(sock: socket.socket, cmd: str) -> None:
+    raw = cmd.encode("utf-8")
+    sock.sendall(f"{len(raw):04x}".encode("ascii") + raw)
+    status = _recv_exact(sock, 4)
+    if status == b"OKAY":
+        return
+    if status == b"FAIL":
+        length = int(_recv_exact(sock, 4).decode("ascii"), 16)
+        msg = _recv_exact(sock, length).decode("utf-8", errors="replace")
+        raise AdbError(f"ADB tunnel failed ({cmd}): {msg}")
+    raise AdbError(f"Unexpected ADB server response ({cmd}): {status!r}")
+
+
+class _AdbTunneledHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection tunneled directly over the ADB server socket (zero localhost TCP forward ports)."""
+
+    def __init__(
+        self,
+        serial: str,
+        device_port: int = DEFAULT_DEVICE_PORT,
+        *,
+        timeout: float = 10.0,
+        adb_host: str | None = None,
+        adb_port: int | None = None,
+    ):
+        super().__init__("127.0.0.1", device_port, timeout=timeout)
+        default_host, default_port = _adb_server_addr()
+        self._serial = serial
+        self._device_port = int(device_port)
+        self._adb_host = adb_host or default_host
+        self._adb_port = int(adb_port or default_port)
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._adb_host, self._adb_port), timeout=self.timeout)
+        try:
+            sock.settimeout(self.timeout)
+            target = f"host:transport:{self._serial}" if self._serial else "host:transport-any"
+            _adb_send_command(sock, target)
+            _adb_send_command(sock, f"tcp:{self._device_port}")
+        except Exception:
+            sock.close()
+            raise
+        self.sock = sock
 
 
 def _cache_dir() -> Path:
@@ -62,12 +129,42 @@ def find_u2_apk() -> Path:
 
 
 class FastClient:
-    """Zero-subprocess HTTP JSON-RPC client talking directly to forwarded u2.apk on 127.0.0.1."""
+    """Zero-subprocess HTTP JSON-RPC client talking to on-device u2.apk via direct ADB socket."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_LOCAL_PORT_BASE, serial: str = ""):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = DEFAULT_LOCAL_PORT_BASE,
+        serial: str = "",
+        *,
+        device_port: int = DEFAULT_DEVICE_PORT,
+        transport: str = "adb",
+        adb_host: str | None = None,
+        adb_port: int | None = None,
+    ):
         self.host = host
         self.port = port
         self.serial = serial
+        self.device_port = int(device_port)
+        self.transport = transport
+        self.adb_host = adb_host
+        self.adb_port = adb_port
+
+    def _open_connection(self, timeout: float) -> http.client.HTTPConnection:
+        if self.transport == "adb":
+            return _AdbTunneledHTTPConnection(
+                serial=self.serial,
+                device_port=self.device_port,
+                timeout=timeout,
+                adb_host=self.adb_host,
+                adb_port=self.adb_port,
+            )
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def _endpoint_label(self) -> str:
+        if self.transport == "adb":
+            return f"adb://{self.serial or 'default'}:tcp:{self.device_port}"
+        return f"{self.host}:{self.port}"
 
     def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 10.0
@@ -79,8 +176,9 @@ class FastClient:
         }
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         last_exc: Exception | None = None
+        endpoint = self._endpoint_label()
         for attempt in range(2):
-            conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            conn = self._open_connection(timeout=timeout)
             try:
                 conn.request(method, path, body=payload, headers=headers)
                 resp = conn.getresponse()
@@ -90,17 +188,17 @@ class FastClient:
                 return data
             except AdbError:
                 raise
-            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as exc:
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, EOFError) as exc:
                 last_exc = exc
                 if attempt == 0:
                     time.sleep(0.12)
                     continue
-                raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {exc}") from exc
+                raise AdbError(f"Fast daemon unreachable on {endpoint}: {exc}") from exc
             except Exception as exc:
-                raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {exc}") from exc
+                raise AdbError(f"Fast daemon unreachable on {endpoint}: {exc}") from exc
             finally:
                 conn.close()
-        raise AdbError(f"Fast daemon unreachable on {self.host}:{self.port}: {last_exc}")
+        raise AdbError(f"Fast daemon unreachable on {endpoint}: {last_exc}")
 
     def ping(self, *, timeout: float = 1.0) -> tuple[bool, float]:
         t0 = time.perf_counter()
@@ -221,11 +319,12 @@ def get_fast_client(serial: str | None = None) -> FastClient | None:
     meta = load_daemon_meta(serial)
     if not meta:
         return None
-    port = int(meta.get("local_port", 0))
-    if port <= 0:
+    meta_serial = str(meta.get("serial", ""))
+    if not meta_serial:
         return None
-    client = FastClient(host="127.0.0.1", port=port, serial=str(meta.get("serial", "")))
-    ok, _ = client.ping(timeout=0.35)
+    device_port = int(meta.get("device_port") or DEFAULT_DEVICE_PORT)
+    client = FastClient(serial=meta_serial, device_port=device_port, transport="adb")
+    ok, _ = client.ping(timeout=0.5)
     return client if ok else None
 
 
@@ -235,7 +334,27 @@ def ensure_fast_client(adb: AdbClient) -> FastClient:
     if fc is not None:
         return fc
     res = start_daemon(adb)
-    return FastClient(host="127.0.0.1", port=int(res["local_port"]), serial=str(res["serial"]))
+    return FastClient(
+        serial=str(res["serial"]),
+        device_port=int(res["device_port"]),
+        transport="adb",
+    )
+
+
+def _cleanup_legacy_tcp_forwards(adb: AdbClient, serial: str, meta: dict[str, Any] | None = None) -> None:
+    """Remove any leftover legacy adb forward tcp:PORT rules so no unauthenticated localhost port stays open."""
+    ports = {_default_local_port(serial)}
+    if meta and meta.get("local_port"):
+        try:
+            ports.add(int(meta["local_port"]))
+        except (TypeError, ValueError):
+            pass
+    for p in ports:
+        if p > 0:
+            try:
+                adb.raw(["forward", "--remove", f"tcp:{p}"], timeout=5.0)
+            except Exception:
+                pass
 
 
 def start_daemon(
@@ -245,18 +364,22 @@ def start_daemon(
     device_port: int = DEFAULT_DEVICE_PORT,
     restart: bool = False,
 ) -> dict[str, Any]:
-    """Push u2.apk if needed, start persistent on-device RPC server, and set up adb forward."""
+    """Push u2.apk if needed and start persistent on-device RPC server (tunneled directly over ADB, 0 TCP ports)."""
+    del local_port  # No longer binds a localhost TCP forward port
     serial = adb.resolve_serial()
-    lport = local_port or _default_local_port(serial)
-    client = FastClient(host="127.0.0.1", port=lport, serial=serial)
+    old_meta = load_daemon_meta(serial)
+    _cleanup_legacy_tcp_forwards(adb, serial, old_meta)
+
+    client = FastClient(serial=serial, device_port=device_port, transport="adb")
 
     if not restart:
         ok, ms = client.ping(timeout=0.5)
         if ok:
-            _save_daemon_meta(serial, lport, device_port)
+            _save_daemon_meta(serial, device_port)
             return {
                 "serial": serial,
-                "local_port": lport,
+                "transport": "adb",
+                "local_port": None,
                 "device_port": device_port,
                 "status": "already_running",
                 "ping_ms": round(ms, 2),
@@ -284,12 +407,7 @@ def start_daemon(
     )
     adb.shell(launch_cmd, check=False)
 
-    # Set up TCP port forwarding
-    fwd = adb.raw(["forward", f"tcp:{lport}", f"tcp:{device_port}"], timeout=10.0)
-    if fwd.returncode != 0:
-        raise AdbError(f"adb forward failed: {fwd.stderr or fwd.stdout}")
-
-    # Wait for /ping -> pong (allow slightly longer startup on wireless ADB)
+    # Wait for /ping -> pong directly over ADB socket (no adb forward port opened)
     startup_timeout = 14.0 if ":" in serial else 8.0
     deadline = time.monotonic() + startup_timeout
     ping_ms = 0.0
@@ -304,10 +422,11 @@ def start_daemon(
                     client.rpc("setConfigurator", [cfg], timeout=2.0)
             except Exception:
                 pass
-            _save_daemon_meta(serial, lport, device_port)
+            _save_daemon_meta(serial, device_port)
             return {
                 "serial": serial,
-                "local_port": lport,
+                "transport": "adb",
+                "local_port": None,
                 "device_port": device_port,
                 "status": "started",
                 "ping_ms": round(ping_ms, 2),
@@ -318,10 +437,11 @@ def start_daemon(
     raise AdbError(f"Fast daemon failed to start within {startup_timeout:.0f}s. Device log:\n{log_tail}")
 
 
-def _save_daemon_meta(serial: str, local_port: int, device_port: int) -> None:
+def _save_daemon_meta(serial: str, device_port: int, local_port: int | None = None) -> None:
     p = _daemon_meta_path(serial)
     data = {
         "serial": serial,
+        "transport": "adb",
         "local_port": local_port,
         "device_port": device_port,
         "started_at": time.time(),
@@ -330,12 +450,11 @@ def _save_daemon_meta(serial: str, local_port: int, device_port: int) -> None:
 
 
 def stop_daemon(adb: AdbClient) -> dict[str, Any]:
-    """Stop the on-device u2 server and remove port forwarding & metadata."""
+    """Stop the on-device u2 server and remove any legacy port forwarding & metadata."""
     serial = adb.resolve_serial()
     meta = load_daemon_meta(serial)
     adb.shell("pkill -f com.github.uiautomator2.Console 2>/dev/null || true", check=False)
-    if meta and meta.get("local_port"):
-        adb.raw(["forward", "--remove", f"tcp:{meta['local_port']}"], timeout=10.0)
+    _cleanup_legacy_tcp_forwards(adb, serial, meta)
     p = _daemon_meta_path(serial)
     if p.is_file():
         p.unlink(missing_ok=True)
@@ -343,18 +462,19 @@ def stop_daemon(adb: AdbClient) -> dict[str, Any]:
 
 
 def daemon_status(adb: AdbClient) -> dict[str, Any]:
-    """Check daemon status and ping latency."""
+    """Check daemon status and ping latency over direct ADB socket."""
     serial = adb.resolve_serial()
     meta = load_daemon_meta(serial)
     if not meta:
-        return {"serial": serial, "running": False, "local_port": None, "ping_ms": None}
-    port = int(meta.get("local_port", 0))
-    client = FastClient(host="127.0.0.1", port=port, serial=serial)
+        return {"serial": serial, "running": False, "transport": "adb", "local_port": None, "ping_ms": None}
+    device_port = int(meta.get("device_port") or DEFAULT_DEVICE_PORT)
+    client = FastClient(serial=serial, device_port=device_port, transport="adb")
     ok, ms = client.ping(timeout=1.0)
     return {
         "serial": serial,
         "running": ok,
-        "local_port": port,
-        "device_port": meta.get("device_port", DEFAULT_DEVICE_PORT),
+        "transport": "adb",
+        "local_port": None,
+        "device_port": device_port,
         "ping_ms": round(ms, 2) if ok else None,
     }

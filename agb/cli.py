@@ -759,7 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 text = (
                     f"daemon {res['status']} serial={res['serial']} "
-                    f"127.0.0.1:{res['local_port']} -> device:{res['device_port']} "
+                    f"adb-tunnel -> device:{res['device_port']} "
                     f"(ping={res['ping_ms']}ms)"
                 )
                 _emit({"ok": True, **res}, as_json=as_json, text=text)
@@ -776,7 +776,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ocr_ok, ocr_ms = ping_ocr_server()
                 res["ocr_worker"] = {"running": ocr_ok, "ping_ms": round(ocr_ms, 2) if ocr_ok else None}
                 text = (
-                    f"daemon running serial={res['serial']} port={res['local_port']} ping={res['ping_ms']}ms"
+                    f"daemon running serial={res['serial']} transport={res.get('transport', 'adb')} device_port={res.get('device_port', 9008)} ping={res['ping_ms']}ms"
                     if res["running"]
                     else f"daemon stopped serial={res['serial']}"
                 )

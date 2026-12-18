@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -17,7 +19,7 @@ from typing import Any
 from .adb import AdbClient, AdbError
 from .annotate import capture_screenshot_bytes, save_screenshot
 from .fast import ensure_fast_client
-from .ocr_server import DEFAULT_OCR_PORT
+from .ocr_server import DEFAULT_OCR_PORT, LOOPBACK, MAX_BODY_BYTES, read_worker_token, worker_proof
 from .ui import UiElement, UiSnapshot, capture_snapshot, save_snapshot
 
 
@@ -84,17 +86,36 @@ def _ocr_port() -> int:
     return int(os.environ.get("AGB_OCR_PORT") or DEFAULT_OCR_PORT)
 
 
+def _authenticate_worker(conn: http.client.HTTPConnection, token: str) -> bool:
+    nonce = secrets.token_hex(16)
+    conn.request(
+        "GET",
+        "/ping",
+        headers={"X-AGB-Challenge": nonce, "X-AGB-Proof": worker_proof(token, nonce, role="client")},
+    )
+    resp = conn.getresponse()
+    if resp.status != 200 or resp.will_close:
+        return False
+    raw = resp.read(1025)
+    if len(raw) > 1024 or not resp.isclosed():
+        return False
+    reply = json.loads(raw)
+    proof = reply.get("proof")
+    return isinstance(proof, str) and hmac.compare_digest(
+        proof.encode("utf-8"), worker_proof(token, nonce, role="worker").encode("ascii")
+    )
+
+
 def ping_ocr_server(port: int | None = None, *, timeout: float = 0.35) -> tuple[bool, float]:
     p = port or _ocr_port()
     t0 = time.perf_counter()
-    conn = http.client.HTTPConnection("127.0.0.1", p, timeout=timeout)
+    token = read_worker_token(p)
+    if token is None:
+        return False, (time.perf_counter() - t0) * 1000.0
+    conn = http.client.HTTPConnection(LOOPBACK, p, timeout=timeout)
     try:
-        conn.request("GET", "/ping")
-        resp = conn.getresponse()
-        raw = resp.read()
-        ok = resp.status == 200 and b'"ok": true' in raw.lower()
-        return ok, (time.perf_counter() - t0) * 1000.0
-    except Exception:
+        return _authenticate_worker(conn, token), (time.perf_counter() - t0) * 1000.0
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return False, (time.perf_counter() - t0) * 1000.0
     finally:
         conn.close()
@@ -102,12 +123,17 @@ def ping_ocr_server(port: int | None = None, *, timeout: float = 0.35) -> tuple[
 
 def stop_ocr_server(port: int | None = None) -> bool:
     p = port or _ocr_port()
-    conn = http.client.HTTPConnection("127.0.0.1", p, timeout=1.0)
+    token = read_worker_token(p)
+    if token is None:
+        return False
+    conn = http.client.HTTPConnection(LOOPBACK, p, timeout=1.0)
     try:
-        conn.request("POST", "/shutdown")
-        conn.getresponse().read()
-        return True
-    except Exception:
+        if not _authenticate_worker(conn, token):
+            return False
+        conn.request("POST", "/shutdown", headers={"Authorization": f"Bearer {token}"})
+        resp = conn.getresponse()
+        return resp.status == 200
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return False
     finally:
         conn.close()
@@ -135,7 +161,7 @@ def ensure_ocr_server(port: int | None = None, *, start_timeout: float = 20.0) -
         )
 
     try:
-        subprocess.Popen(
+        worker = subprocess.Popen(
             [py, str(server_script), "--port", str(p)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -152,6 +178,8 @@ def ensure_ocr_server(port: int | None = None, *, start_timeout: float = 20.0) -
         ok, _ = ping_ocr_server(p, timeout=0.5)
         if ok:
             return p
+        if worker.poll() is not None:
+            return None
         time.sleep(0.25)
     return None
 
@@ -240,21 +268,32 @@ def _run_via_warm_server(
     max_width: int = 540,
     timeout: float = 25.0,
 ) -> UiSnapshot | None:
+    if not img_bytes or len(img_bytes) > MAX_BODY_BYTES:
+        return None
     port = ensure_ocr_server()
     if port is None:
         return None
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    token = read_worker_token(port)
+    if token is None:
+        return None
+    conn = http.client.HTTPConnection(LOOPBACK, port, timeout=timeout)
     try:
+        if not _authenticate_worker(conn, token):
+            return None
         conn.request(
             "POST",
             f"/ocr?max_width={int(max_width)}",
             body=img_bytes,
-            headers={"Content-Type": "application/octet-stream"},
+            headers={"Content-Type": "application/octet-stream", "Authorization": f"Bearer {token}"},
         )
         resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
         if resp.status != 200:
             return None
+        response_limit = 2 * 1024 * 1024
+        raw = resp.read(response_limit + 1)
+        if len(raw) > response_limit or not resp.isclosed():
+            return None
+        raw = raw.decode("utf-8", errors="replace")
         return parse_indra_json(
             raw,
             serial=serial,
@@ -301,9 +340,12 @@ def run_indra_ocr(
     if not binary:
         raise AdbError("indra-ocr binary not found on PATH (install with: pip install indra-ocr)")
 
-    tmp_path = Path(tempfile.gettempdir()) / f"agb-ocr-{int(time.time() * 1000)}.png"
-    tmp_path.write_bytes(img_bytes)
+    suffix = ".jpg" if img_bytes.startswith(b"\xff\xd8") else ".png"
+    tmp_path: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(img_bytes)
         env = os.environ.copy()
         env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         env.setdefault("HF_HUB_OFFLINE", "1")
@@ -335,7 +377,8 @@ def run_indra_ocr(
     except subprocess.TimeoutExpired as exc:
         raise AdbError(f"indra-ocr timed out after {timeout}s") from exc
     finally:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 _CAPTCHA_ACTIVITY_RE = re.compile(

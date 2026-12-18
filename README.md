@@ -202,3 +202,9 @@ Released under the [MIT License](LICENSE).
 ## Author
 
 - **hxxrith** — [https://github.com/hxxrith](https://github.com/hxxrith)
+
+### Local OCR worker
+
+The warm OCR worker listens only on IPv4 loopback. AGB authenticates each worker using a fresh token stored in your local user profile. The worker accepts bounded PNG/JPEG screenshots; if warm OCR cannot handle a screenshot, AGB still tries the one-shot OCR CLI.
+
+When upgrading from a release with an older warm worker, stop it first using `agb daemon stop` from the old installation, or restart the computer. The new client will not send screenshots to or stop an unauthenticated listener. AGB starts the protected worker on the next OCR request.
